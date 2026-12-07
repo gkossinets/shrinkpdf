@@ -195,12 +195,28 @@ def test_mrc_rebuilds_pages_from_mask(tmp_path: Path) -> None:
         assert sum(page.getdata()) / (page.width * page.height) > 200
 
 
-def test_rejects_pdf_without_scans(tmp_path: Path) -> None:
-    src = tmp_path / "in.pdf"
+def make_blank_pdf(path: Path) -> None:
+    """A one-page PDF with no images."""
     pdf = pikepdf.new()
     pdf.add_blank_page()
-    pdf.save(src)
-    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf")]) == 1
+    pdf.save(path)
+
+
+@pytest.mark.parametrize("mode", ["auto", "bitonal"])
+def test_unsupported_pdf_suggests_pdfsizeopt(tmp_path: Path, capsys, mode: str) -> None:
+    src = tmp_path / "in.pdf"
+    make_blank_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", mode]) == 1
+    assert "pdfsizeopt" in capsys.readouterr().err
+
+
+@needs_tools
+def test_forced_mrc_without_mrc_pages_suggests_pdfsizeopt(tmp_path: Path, capsys) -> None:
+    src = tmp_path / "in.pdf"
+    make_bitonal_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", "mrc"]) == 1
+    assert "pdfsizeopt" in capsys.readouterr().err
+    assert not (tmp_path / "out.pdf").exists()
 
 
 def test_refuses_to_overwrite_input(tmp_path: Path) -> None:

@@ -39,6 +39,12 @@ COMMON_TOOLS = ["pdfimages", "pdfinfo", "jbig2", "qpdf"]
 MRC_TOOLS = ["magick", "jbig2topdf.py"]
 BITONAL_TOOLS = ["pdftoppm"]
 
+PDFSIZEOPT_HINT = (
+    "this PDF is outside what shrinkpdf handles (scanned 1-bit pages); for general "
+    "PDF optimization (fonts, duplicate objects, lossless image recompression) try "
+    "pdfsizeopt: https://github.com/pts/pdfsizeopt"
+)
+
 # Filters that already hold lossy or JBIG2 data; re-encoding them is out of scope.
 SKIP_FILTERS = {"/JBIG2Decode", "/DCTDecode", "/JPXDecode"}
 
@@ -54,6 +60,11 @@ class PageImages:
 def log(msg: str) -> None:
     """Print a progress message to stderr."""
     print(f"shrinkpdf: {msg}", file=sys.stderr, flush=True)
+
+
+def suggest_pdfsizeopt() -> None:
+    """Point the user to a general-purpose optimizer for PDFs we don't handle."""
+    log(f"info: {PDFSIZEOPT_HINT}")
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -182,10 +193,17 @@ def qpdf_page_spec(n_pages: int, convert: list[int], src: str, body: str) -> lis
 
 
 def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
-               inventory: dict[int, PageImages], work: Path) -> None:
-    """Rebuild text pages from their masks, keep colour pages, re-OCR."""
+               inventory: dict[int, PageImages], work: Path) -> bool:
+    """Rebuild text pages from their masks, keep colour pages, re-OCR.
+
+    Returns True if the output was written.
+    """
     keep = {int(x) for x in args.keep.split(",") if x.strip()}
     convert, original = plan_pages(n_pages, inventory, args.color_threshold * 1024, keep)
+    if not convert:
+        log("no Internet Archive MRC text pages found")
+        suggest_pdfsizeopt()
+        return False
     log(f"{n_pages} pages: re-encoding {len(convert)}, keeping {len(original)} untouched"
         + (f" ({', '.join(map(str, original))})" if len(original) <= 20 else ""))
 
@@ -218,6 +236,7 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
 
     run(["qpdf", "--object-streams=generate", "--recompress-flate",
          "--compression-level=9", str(final_in), str(out)])
+    return True
 
 
 # ------------------------------------------------------------------ bitonal mode
@@ -327,6 +346,7 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
         log(f"skipping {skipped} images with a custom /Decode array")
     if not candidates:
         log("no 1-bit images to re-encode")
+        suggest_pdfsizeopt()
         return False
     log(f"{n_pages} pages: re-encoding {len(candidates)} 1-bit images")
 
@@ -445,6 +465,7 @@ def main(argv: list[str]) -> int:
         mode = detect_mode(n_pages, inventory, args.color_threshold * 1024)
         if mode is None:
             log("no Internet Archive MRC pages or 1-bit scan images found; nothing to do")
+            suggest_pdfsizeopt()
             return 1
         log(f"mode: {mode}")
 
@@ -458,8 +479,10 @@ def main(argv: list[str]) -> int:
     work = Path(tempfile.mkdtemp(prefix="shrinkpdf-"))
     try:
         if mode == "mrc":
-            shrink_mrc(src, out, args, n_pages, inventory, work)
-        elif not shrink_bitonal(src, out, args, n_pages, work):
+            written = shrink_mrc(src, out, args, n_pages, inventory, work)
+        else:
+            written = shrink_bitonal(src, out, args, n_pages, work)
+        if not written:
             return 1
     finally:
         if args.keep_temp:
