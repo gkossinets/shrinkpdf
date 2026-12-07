@@ -9,7 +9,24 @@ General-purpose optimizers often barely help on book scans, because the images a
 | `mrc` | Internet Archive scans (colour background + foreground + 1-bit JBIG2 soft mask per page) | Keeps only the text mask on plain text pages, fixes its inverted polarity, re-encodes in symbol mode, keeps colour pages (covers, plates) untouched, re-OCRs with ocrmypdf | 25 MB → 5.3 MB (370 pages) |
 | `bitonal` | Black-and-white scans stored as CCITT G4, Flate or uncompressed 1-bit images (HathiTrust, Google Books, older scanners) | Replaces each 1-bit image in place with JBIG2; page structure, text layer, bookmarks and colour images are untouched | 68 MB → 11 MB (603 pages)<br>66 MB → 20 MB (633 pages, with plates) |
 
-The mode is detected automatically. See [docs/internet-archive-pdf-anatomy.md](docs/internet-archive-pdf-anatomy.md) for why Internet Archive PDFs are built the way they are, and why their masks compress poorly.
+The mode is detected automatically.
+
+## Why Internet Archive scans are large
+
+Every page of an Internet Archive PDF is built from three stacked images. This layout is called mixed raster content (MRC), the same idea as DjVu:
+
+1. **Background:** a colour JPEG 2000 image at a third of the scan resolution. It holds the paper tone, stains and photos.
+2. **Foreground:** a colour JPEG 2000 image holding the ink colour. On text pages it is nearly flat and tiny.
+3. **Soft mask:** a 1-bit JBIG2 image at full resolution (often 360 ppi). It decides where the foreground shows through; in practice, it is the text.
+
+The split makes sense for an archive. Text needs sharp edges, which a 1-bit image keeps. Paper and pictures need smooth tone, which JPEG 2000 stores cheaply at low resolution. Coloured ink and marginalia survive, and one pipeline works for every book.
+
+But the text mask ends up being most of the file. In a typical 370-page book, the masks took 15.6 MB of 25 MB. There are two reasons:
+
+- **Each page is encoded on its own.** JBIG2's symbol mode stores each repeated letter shape once, in a dictionary shared across pages. These masks use generic mode, so every page stores all its pixels.
+- **The polarity is reversed.** In a soft mask, white means "show the foreground", so the text is white and the paper black: about 89% of each mask is black. Symbol matching looks for small black shapes on white. Here it sees one large black shape full of letter-shaped holes, so there is nothing to match.
+
+Everything is already compressed in formats that general-purpose optimizers (such as [pdfsizeopt](https://github.com/pts/pdfsizeopt)) don't recompress, which is why they barely help. `shrinkpdf` inverts the masks and re-encodes them in symbol mode across the whole book. For details and the measurements, see [docs/internet-archive-pdf-anatomy.md](docs/internet-archive-pdf-anatomy.md).
 
 ## Install
 
