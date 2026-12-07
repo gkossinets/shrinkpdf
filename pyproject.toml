@@ -8,8 +8,15 @@ version = "0.1.0"
 description = "Shrink scanned-book PDFs by re-encoding their 1-bit images as JBIG2 symbol mode"
 readme = "README.md"
 requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
 authors = [{name = "Gregory Kossinets"}]
 keywords = ["pdf", "jbig2", "scan", "compression", "internet-archive"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
 dependencies = [
     "pikepdf>=9.0",
     "pillow>=10.1",

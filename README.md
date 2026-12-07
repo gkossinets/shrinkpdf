@@ -59,3 +59,7 @@ pytest
 ```
 
 The tests build small synthetic PDFs (Flate 1-bit images, stencil masks, IA-style MRC pages), so no book scans are needed. End-to-end tests are skipped if the system tools are missing.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
