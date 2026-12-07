@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# macOS
+.DS_Store
+
+# IDEs
+.vscode/
+.idea/
+
+# Never commit book scans or outputs
+*.pdf
+*.pbm
+*.pgm
+
+# Local Claude Code settings
+.claude/settings.local.json

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shrinkpdf"
+version = "0.1.0"
+description = "Shrink scanned-book PDFs by re-encoding their 1-bit images as JBIG2 symbol mode"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{name = "Gregory Kossinets"}]
+keywords = ["pdf", "jbig2", "scan", "compression", "internet-archive"]
+dependencies = [
+    "pikepdf>=9.0",
+    "pillow>=10.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[project.scripts]
+shrinkpdf = "shrinkpdf:cli"
+
+[tool.setuptools]
+py-modules = ["shrinkpdf"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
