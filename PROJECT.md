@@ -2,7 +2,7 @@
 
 ## Status (2026-12-07)
 
-v0.1.0. Both modes work and have been tested on real books. There are 13 tests: unit tests for the parsers and planners, plus end-to-end runs on synthetic PDFs.
+v0.1.0. Both modes work and have been tested on real books. There are 15 tests: unit tests for the parsers and planners, plus end-to-end runs on synthetic PDFs.
 
 Real-book results:
 
