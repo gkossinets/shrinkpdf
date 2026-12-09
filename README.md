@@ -1,6 +1,6 @@
 # shrinkpdf
 
-`shrinkpdf` is a command-line tool written in Python, designed primarily to shrink Internet Archive PDF files. It also handles other black-and-white book scans, such as those from HathiTrust and Google Books.
+`shrinkpdf` is a command-line tool written in Python, designed primarily to reduce the size of Internet Archive PDF files and make them faster to page through on e-readers. It also handles other black-and-white book scans, such as those from HathiTrust and Google Books.
 
 It works by re-encoding the black-and-white page images as JBIG2 in symbol mode, where each repeated glyph shape is stored once in a dictionary shared across many pages.
 
