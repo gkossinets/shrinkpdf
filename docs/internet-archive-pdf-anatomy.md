@@ -1,6 +1,6 @@
 # Anatomy of an Internet Archive book scan, and how to shrink one
 
-I had a 25 MB, 370-page PDF of a book scanned by the Internet Archive. A general-purpose optimizer (pdfsizeopt) shrank it by 2%. To find out why, I looked at how the pages are built.
+I had a 25 MB, 370-page PDF of a book scanned by the Internet Archive, which rendered very sluggish on my e-reader. A general-purpose optimizer (pdfsizeopt) shrank it by 2%. To find out why, I looked at how the pages are built.
 
 ## What's inside a page
 
