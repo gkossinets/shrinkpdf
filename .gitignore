@@ -24,3 +24,7 @@ venv/
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Working notes for Claude and the maintainer, kept local
+CLAUDE.md
+PROJECT.md
