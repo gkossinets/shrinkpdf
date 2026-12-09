@@ -13,20 +13,7 @@ The mode is detected automatically.
 
 ## Why Internet Archive scans are large
 
-Every page of an Internet Archive PDF is built from three stacked images. This layout is called mixed raster content (MRC), the same idea as DjVu:
-
-1. **Background:** a colour JPEG 2000 image at a third of the scan resolution. It holds the paper tone, stains and photos.
-2. **Foreground:** a colour JPEG 2000 image holding the ink colour. On text pages it is nearly flat and tiny.
-3. **Soft mask:** a 1-bit JBIG2 image at full resolution (often 360 ppi). It decides where the foreground shows through; in practice, it is the text.
-
-The split makes sense for an archive. Text needs sharp edges, which a 1-bit image keeps. Paper and pictures need smooth tone, which JPEG 2000 stores cheaply at low resolution. Coloured ink and marginalia survive, and one pipeline works for every book.
-
-But the text mask ends up being most of the file. In a typical 370-page book, the masks took 15.6 MB of 25 MB. There are two reasons:
-
-- **Each page is encoded on its own.** JBIG2's symbol mode stores each repeated letter shape once, in a dictionary shared across pages. These masks use generic mode, so every page stores all its pixels.
-- **The polarity is reversed.** In a soft mask, white means "show the foreground", so the text is white and the paper black: about 89% of each mask is black. Symbol matching looks for small black shapes on white. Here it sees one large black shape full of letter-shaped holes, so there is nothing to match.
-
-Everything is already compressed in formats that general-purpose optimizers (such as [pdfsizeopt](https://github.com/pts/pdfsizeopt)) don't recompress, which is why they barely help. `shrinkpdf` inverts the masks and re-encodes them in symbol mode across the whole book. For details and the measurements, see [docs/internet-archive-pdf-anatomy.md](docs/internet-archive-pdf-anatomy.md).
+Internet Archive PDFs store the text of each page as a separate 1-bit mask, layered over colour images of the paper and ink. The masks take most of the file: each page is compressed on its own, and the text is stored white on black, which defeats JBIG2's glyph matching. In a typical 370-page book, the masks took 15.6 MB of 25 MB. General-purpose optimizers such as [pdfsizeopt](https://github.com/pts/pdfsizeopt) don't recompress these images, so they barely help. For the full breakdown, see [docs/internet-archive-pdf-anatomy.md](docs/internet-archive-pdf-anatomy.md).
 
 ## Install
 
