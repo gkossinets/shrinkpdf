@@ -57,6 +57,7 @@ shrinkpdf sample.pdf
 - **The input is never modified.** The script refuses to write over it.
 - **Bitonal mode verifies its output.** Every page is rendered before and after (50 dpi, greyscale). The output is written only if no page differs by more than 2% (`--max-diff`). A flipped image would differ by around 85%; lossy glyph matching typically stays under about 1%.
 - **Symbol matching is lossy.** At the default threshold of 0.85, near-identical glyph shapes are merged. In principle this can substitute one character for a similar one (the Xerox 6/8 problem). Use `-t 0.9` or higher for tables of numbers.
+- **MRC mode keeps anything that isn't plain paper.** A page is converted if its colour layers are small (40 KB or less, `-c`), or if they are larger but turn out to be blank paper. Some Internet Archive scans store front matter with full-resolution backgrounds that are large even when blank. Covers, plates and photos stay untouched, and `-k` keeps any pages you name.
 - **MRC mode drops paper tone and ink colour** on converted pages, and replaces the Internet Archive's OCR text with a fresh ocrmypdf/Tesseract pass.
 
 ## Not handled
