@@ -8,8 +8,8 @@ General-purpose optimizers often barely help on book scans, because the images a
 
 | Mode | Input | What it does | Typical result |
 |---|---|---|---|
-| `mrc` | Internet Archive scans (colour background + foreground + 1-bit JBIG2 soft mask per page) | Keeps only the text mask on plain text pages, fixes its inverted polarity, re-encodes in symbol mode, keeps colour pages (covers, plates) untouched, re-OCRs with ocrmypdf | 25 MB → 5.3 MB (370 pages) |
-| `bitonal` | Black-and-white scans stored as CCITT G4, Flate or uncompressed 1-bit images (HathiTrust, Google Books, older scanners) | Replaces each 1-bit image in place with JBIG2; page structure, text layer, bookmarks and colour images are untouched | 68 MB → 11 MB (603 pages)<br>66 MB → 20 MB (633 pages, with plates) |
+| `mrc` | Internet Archive scans (colour background + foreground + 1-bit JBIG2 soft mask per page) | Keeps only the text mask on plain text pages, fixes its inverted polarity, re-encodes in symbol mode, keeps pages with anything but paper in the background (covers, plates, illustrations, coloured headings) untouched, re-OCRs with ocrmypdf | 25 MB → 5.3 MB (370 pages) |
+| `bitonal` | Black-and-white scans stored as CCITT G4, Flate or uncompressed 1-bit images (HathiTrust, Google Books, older scanners) | Replaces each 1-bit image in place with JBIG2; page structure, text layer, bookmarks and colour images are untouched. Pages with no text get an OCR layer | 68 MB → 11 MB (603 pages)<br>66 MB → 20 MB (633 pages, with plates) |
 
 The mode is detected automatically. Auto mode skips PDFs with less than 2 MB of 1-bit scan images, which are usually born-digital books with a few logos or rules; `-m bitonal` forces a run.
 
@@ -45,7 +45,7 @@ shrinkpdf --help
 
 Exit codes: `0` success, `1` nothing to do or verification failed, `2` bad input or missing tools.
 
-**A large book can take a long time.** On a 10-core Apple M1 Max, a 603-page `bitonal` book took about 10 minutes, and a 574-page `mrc` book took about 32 minutes, most of it OCR. Every page image is extracted and re-encoded, and symbol-mode JBIG2 compares glyph shapes across a whole batch of pages. On top of that, `mrc` mode runs OCR on every converted page, and `bitonal` mode renders every page twice to verify the output. These steps already run in parallel on all cores (`-j` sets the number). If you don't need a text layer, `--no-ocr` skips the OCR pass in `mrc` mode. To check the result before running on a whole book, try a short excerpt first:
+**A large book can take a long time.** On a 10-core Apple M1 Max, a 603-page `bitonal` book took about 10 minutes, and a 574-page `mrc` book took about 32 minutes, most of it OCR. Every page image is extracted and re-encoded, and symbol-mode JBIG2 compares glyph shapes across a whole batch of pages. On top of that, `mrc` mode runs OCR on every converted page, and `bitonal` mode renders every page twice to verify the output. These steps already run in parallel on all cores (`-j` sets the number). If you don't need a text layer, `--no-ocr` skips the OCR pass. To check the result before running on a whole book, try a short excerpt first:
 
 ```zsh
 qpdf book.pdf --pages . 100-109 -- sample.pdf
@@ -57,13 +57,13 @@ shrinkpdf sample.pdf
 - **The input is never modified.** The script refuses to write over it.
 - **Bitonal mode verifies its output.** Every page is rendered before and after (50 dpi, greyscale). The output is written only if no page differs by more than 2% (`--max-diff`). A flipped image would differ by around 85%; lossy glyph matching typically stays under about 1%.
 - **Symbol matching is lossy.** At the default threshold of 0.85, near-identical glyph shapes are merged. In principle this can substitute one character for a similar one (the Xerox 6/8 problem). Use `-t 0.9` or higher for tables of numbers.
-- **MRC mode keeps anything that isn't plain paper.** A page is converted if its colour layers are small (40 KB or less, `-c`), or if they are larger but turn out to be blank paper. Some Internet Archive scans store front matter with full-resolution backgrounds that are large even when blank. Covers, plates and photos stay untouched, and `-k` keeps any pages you name.
-- **MRC mode drops paper tone and ink colour** on converted pages, and replaces the Internet Archive's OCR text with a fresh ocrmypdf/Tesseract pass.
+- **MRC mode keeps anything that isn't plain paper.** Every page's background layer is checked, whatever its size: the page is converted only if the background is light and nearly uniform in both tone and hue. Yellowed paper, shading near the gutter and show-through pass as paper. Illustrations, photos, covers and coloured headings don't, even when the layer is only a few KB. `-k` keeps any pages you name.
+- **MRC mode drops paper tone and ink colour** on converted pages, and replaces the Internet Archive's OCR text with a fresh ocrmypdf/Tesseract pass. Coloured text drawn through the mask (as opposed to colour in the background) is not detected and comes out black.
+- **Bitonal mode adds OCR only where text is missing** (`ocrmypdf --skip-text`). The render check runs on the OCR'd file.
 
 ## Not handled
 
 - Images already in JBIG2 or JPEG/JPEG 2000 (except the MRC masks in `mrc` mode).
-- 1-bit images with a non-default `/Decode` array. These are skipped and counted.
 - Greyscale or colour JPEG scans of text. Converting them to black and white would help, but it needs a binarization step and a visual review.
 
 ## Tests

@@ -15,6 +15,8 @@ TOOLS = ["pdfimages", "pdfinfo", "pdftoppm", "jbig2", "jbig2topdf.py", "qpdf", "
 needs_tools = pytest.mark.skipif(
     any(shutil.which(t) is None for t in TOOLS), reason="external tools not installed"
 )
+needs_gs = pytest.mark.skipif(shutil.which("gs") is None, reason="ghostscript not installed")
+needs_ocr = pytest.mark.skipif(shutil.which("ocrmypdf") is None, reason="ocrmypdf not installed")
 
 LISTING = """\
 page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio
@@ -50,39 +52,38 @@ def test_parse_image_list_groups_by_page() -> None:
     assert len(inv[1].images) == 2 and len(inv[1].smasks) == 1
     assert inv[1].smasks[0] == {"type": "smask", "width": 2004, "height": 3016, "bpc": 1,
                                 "enc": "jbig2", "xppi": 360, "size": int(11.7 * 1024),
-                                "index": 2}
+                                "index": 2, "object": 752}
     assert [img["index"] for img in inv[1].images] == [0, 1]
     assert inv[2].images[0]["index"] == 0
     assert inv[3].images[0]["enc"] == "ccitt" and not inv[3].smasks
 
 
-def test_plan_pages_keeps_colour_and_requested_pages() -> None:
-    inv = shrinkpdf.parse_image_list(LISTING)
-    # Page 1 has a 57 KB colour layer (> 40 KB), page 3 has no mask.
-    convert, original = shrinkpdf.plan_pages(3, inv, 40 * 1024, keep=set())
-    assert (convert, original) == ([2], [1, 3])
-    convert, original = shrinkpdf.plan_pages(3, inv, 100 * 1024, keep={2})
-    assert (convert, original) == ([1], [2, 3])
-
-
-def test_plan_pages_converts_oversized_page_that_looks_plain() -> None:
-    """A big colour layer alone shouldn't keep a page if it is just paper."""
+def test_plan_pages_checks_every_background_whatever_its_size() -> None:
+    """Small colour layers can hold illustrations, so size alone decides nothing."""
     inv = shrinkpdf.parse_image_list(LISTING)
     calls = []
 
-    def looks_plain(page: int, oversized: list[dict]) -> bool:
-        calls.append((page, [img["index"] for img in oversized]))
+    def looks_plain(page: int, backgrounds: list[dict]) -> bool:
+        calls.append((page, [img["index"] for img in backgrounds]))
+        return page != 2   # page 2's 742-byte background holds an illustration
+
+    convert, original = shrinkpdf.plan_pages(3, inv, set(), looks_plain)
+    assert (convert, original) == ([1], [2, 3])
+    # Only backgrounds are judged: the foreground (same object as the mask) is ink colour.
+    assert calls == [(1, [0]), (2, [0])]
+
+
+def test_plan_pages_skips_requested_pages_without_looking() -> None:
+    inv = shrinkpdf.parse_image_list(LISTING)
+    calls = []
+
+    def looks_plain(page: int, backgrounds: list[dict]) -> bool:
+        calls.append(page)
         return True
 
-    convert, original = shrinkpdf.plan_pages(3, inv, 40 * 1024, set(), looks_plain)
-    assert (convert, original) == ([1, 2], [3])
-    # Only the page over the size limit is checked, and only its oversized image.
-    assert calls == [(1, [0])]
-    convert, _ = shrinkpdf.plan_pages(3, inv, 40 * 1024, set(), lambda p, imgs: False)
-    assert convert == [2]
-    # --keep still wins over the visual check.
-    convert, _ = shrinkpdf.plan_pages(3, inv, 40 * 1024, {1}, looks_plain)
-    assert convert == [2]
+    convert, original = shrinkpdf.plan_pages(3, inv, {1}, looks_plain)
+    assert (convert, original) == ([2], [1, 3])
+    assert calls == [2]
 
 
 def noisy(colour: tuple[int, int, int], size: tuple[int, int] = (600, 900),
@@ -110,6 +111,30 @@ def test_is_plain_paper_rejects_page_with_photo() -> None:
 
 def test_is_plain_paper_rejects_solid_dark_cover() -> None:
     assert not shrinkpdf.is_plain_paper(noisy((20, 60, 110)))
+
+
+def test_is_plain_paper_accepts_yellowed_paper_with_show_through_and_shading() -> None:
+    """Old paper: darker towards the gutter, with faint text from the other side."""
+    img = noisy((236, 222, 170))
+    draw = ImageDraw.Draw(img)
+    for x in range(60):   # gutter shadow, 10% of the width, fading out
+        shade = 30 - x // 2
+        draw.line([(x, 0), (x, img.height)], fill=(236 - shade, 222 - shade, 170 - shade))
+    for y in range(60, 840, 14):   # ghost lines of text, slightly darker paper colour
+        draw.line([(80, y), (540, y)], fill=(214, 200, 150), width=3)
+    assert shrinkpdf.is_plain_paper(img)
+
+
+def test_is_plain_paper_rejects_small_colour_illustration() -> None:
+    """A watercolour vignette on about 2% of the page, as in illustrated IA books."""
+    img = noisy((235, 228, 210))
+    ImageDraw.Draw(img).ellipse([400, 120, 520, 220], fill=(90, 140, 210))
+    assert not shrinkpdf.is_plain_paper(img)
+
+
+def test_is_plain_paper_accepts_greyish_paper() -> None:
+    """Some IA backgrounds are a dull mid grey; that is still paper."""
+    assert shrinkpdf.is_plain_paper(noisy((150, 145, 141)))
 
 
 def test_qpdf_page_spec_interleaves_in_order() -> None:
@@ -184,6 +209,46 @@ def add_page(pdf: pikepdf.Pdf, xobjects: dict[str, pikepdf.Stream], ops: bytes) 
     pdf.pages.append(pikepdf.Page(page))
 
 
+def ccitt_g4(img: Image.Image, byte_align: bool, workdir: Path) -> bytes:
+    """CCITT G4 data for a mode-"1" image, encoded by Ghostscript (which, unlike
+    libtiff, can write the /EncodedByteAlign variant some scanners produce)."""
+    raw, out = workdir / "ccitt.raw", workdir / "ccitt.g4"
+    raw.write_bytes(img.tobytes())
+    align = "true" if byte_align else "false"
+    # BlackIs1 false: 0 bits are black, as PIL packs mode "1".
+    ps = (f"({out}) (w) file << /K -1 /Columns {img.width} /Rows {img.height} "
+          f"/EncodedByteAlign {align} /BlackIs1 false >> /CCITTFaxEncode filter "
+          # Row by row: PostScript strings max out at 64 KB.
+          f"({raw}) (r) file {img.height} {{ 2 copy {(img.width + 7) // 8} string "
+          f"readstring pop writestring }} repeat closefile closefile")
+    shrinkpdf.run(["gs", "-q", "-dNOSAFER", "-dNOPAUSE", "-dBATCH", "-c", ps])
+    return out.read_bytes()
+
+
+def ccitt_stream(pdf: pikepdf.Pdf, img: Image.Image, workdir: Path, stencil: bool,
+                 byte_align: bool = False, ascii85: bool = False) -> pikepdf.Stream:
+    """CCITT G4 1-bit image or stencil mask, optionally in the forms pikepdf can't decode."""
+    data = ccitt_g4(img, byte_align, workdir)
+    parms = pikepdf.Dictionary(K=-1, Columns=img.width, Rows=img.height)
+    if byte_align:
+        parms.EncodedByteAlign = True
+    if ascii85:
+        import base64
+        s = pikepdf.Stream(pdf, base64.a85encode(data) + b"~>")
+        s.Filter = pikepdf.Array([pikepdf.Name.ASCII85Decode, pikepdf.Name.CCITTFaxDecode])
+        s.DecodeParms = pikepdf.Array([None, parms])
+    else:
+        s = pikepdf.Stream(pdf, data)
+        s.Filter, s.DecodeParms = pikepdf.Name.CCITTFaxDecode, parms
+    s.Type, s.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    s.Width, s.Height, s.BitsPerComponent = img.width, img.height, 1
+    if stencil:
+        s.ImageMask = True
+    else:
+        s.ColorSpace = pikepdf.Name.DeviceGray
+    return s
+
+
 def make_bitonal_pdf(path: Path) -> None:
     """Three pages: two DeviceGray 1-bit images and one stencil mask."""
     pdf = pikepdf.new()
@@ -195,12 +260,14 @@ def make_bitonal_pdf(path: Path) -> None:
     pdf.save(path)
 
 
-def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None) -> None:
+def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None,
+                 vignette_page: int | None = None) -> None:
     """Three IA-style pages: low-res background, foreground with an inverted 1-bit SMask.
 
     With `grain`, backgrounds carry scan noise, which makes them large like IA's
     full-resolution front-matter backgrounds. `plate_page` (0-based) gets a dark blue
-    cover instead of paper.
+    cover instead of paper. `vignette_page` gets a small blue illustration in an
+    otherwise plain, small background.
     """
     pdf = pikepdf.new()
     for i in range(3):
@@ -212,6 +279,8 @@ def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None)
             bg_img = noisy((245, 240, 230), bg_size, seed=i)
         else:
             bg_img = Image.new("RGB", bg_size, (245, 240, 230))
+        if i == vignette_page:
+            ImageDraw.Draw(bg_img).ellipse([180, 30, 230, 75], fill=(90, 140, 210))
         bg = jpx_stream(pdf, bg_img)
         fg = jpx_stream(pdf, Image.new("RGB", text.size, (20, 20, 20)))
         # Soft mask: 1 = opaque, so text pixels are 1 and paper is 0 (mostly black), like IA.
@@ -219,6 +288,31 @@ def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None)
                                                     stencil=False))
         add_page(pdf, {"Bg": bg, "Fg": fg},
                  b"q 612 0 0 792 0 0 cm /Bg Do Q q 612 0 0 792 0 0 cm /Fg Do Q")
+    pdf.save(path)
+
+
+def make_awkward_ccitt_pdf(path: Path) -> None:
+    """Two CCITT pages in forms pikepdf refuses: an ASCII85+CCITT filter chain whose
+    /DecodeParms starts with null, and a byte-aligned stencil mask."""
+    pdf = pikepdf.new()
+    work = path.parent
+    a = ccitt_stream(pdf, text_bitmap(0), work, stencil=False, ascii85=True)
+    add_page(pdf, {"Im0": a}, b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+    b = ccitt_stream(pdf, text_bitmap(1), work, stencil=True, byte_align=True)
+    add_page(pdf, {"Im0": b}, b"q 0 g 612 0 0 792 0 0 cm /Im0 Do Q")
+    pdf.save(path)
+
+
+def make_inverted_decode_pdf(path: Path) -> None:
+    """Two pages whose 1-bit images store inverted samples with /Decode [1 0]:
+    a DeviceGray image (sample 1 = black) and a stencil mask (sample 1 = painted)."""
+    pdf = pikepdf.new()
+    for i, stencil in enumerate((False, True)):
+        inverted = ImageChops.invert(text_bitmap(i).convert("L")).convert("1")
+        img = one_bit_stream(pdf, inverted, stencil)
+        img.Decode = pikepdf.Array([1, 0])
+        ops = b"q 0 g 612 0 0 792 0 0 cm /Im0 Do Q" if stencil else b"q 612 0 0 792 0 0 cm /Im0 Do Q"
+        add_page(pdf, {"Im0": img}, ops)
     pdf.save(path)
 
 
@@ -236,9 +330,72 @@ def filters_in(path: Path) -> set[str]:
 def test_bitonal_reencodes_as_jbig2(tmp_path: Path) -> None:
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
     make_bitonal_pdf(src)
-    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 0
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 0
     assert shrinkpdf.page_count(out) == 3
     assert filters_in(out) == {"/JBIG2Decode"}
+
+
+@needs_tools
+@needs_gs
+def test_decode_1bit_falls_back_for_ccitt_pikepdf_cannot_read(tmp_path: Path) -> None:
+    pdf = pikepdf.new()
+    expected = text_bitmap(3)
+    for kwargs in ({"ascii85": True}, {"byte_align": True}):
+        for stencil in (False, True):
+            obj = ccitt_stream(pdf, expected, tmp_path, stencil=stencil, **kwargs)
+            got = shrinkpdf.decode_1bit(obj, pikepdf.new(), tmp_path)
+            assert got.tobytes() == expected.tobytes(), (kwargs, stencil)
+
+
+@needs_tools
+@needs_gs
+def test_bitonal_reencodes_ccitt_pikepdf_cannot_read(tmp_path: Path) -> None:
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_awkward_ccitt_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 0
+    assert filters_in(out) == {"/JBIG2Decode"}
+
+
+def test_decode_1bit_returns_raw_samples_despite_decode_array(tmp_path: Path) -> None:
+    pdf = pikepdf.new()
+    samples = text_bitmap(4)
+    for stencil in (False, True):
+        obj = one_bit_stream(pdf, samples, stencil)
+        obj.Decode = pikepdf.Array([1, 0])
+        assert shrinkpdf.decode_1bit(obj, pikepdf.new(), tmp_path).tobytes() == samples.tobytes()
+
+
+@needs_tools
+def test_bitonal_reencodes_images_with_inverted_decode(tmp_path: Path) -> None:
+    """/Decode [1 0] just swaps what the samples mean; keeping it keeps the page."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_inverted_decode_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 0
+    assert filters_in(out) == {"/JBIG2Decode"}
+    with pikepdf.open(out) as pdf:
+        for page in pdf.pages:
+            # page.images omits stencil masks; read the XObjects directly.
+            [img] = [v for _, v in page.Resources.XObject.items()]
+            assert [float(x) for x in img.Decode] == [1.0, 0.0]
+
+
+@needs_tools
+@needs_ocr
+def test_bitonal_adds_text_layer_when_source_has_none(tmp_path: Path) -> None:
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_bitonal_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 0
+    assert filters_in(out) == {"/JBIG2Decode"}
+    text = shrinkpdf.run(["pdftotext", str(out), "-"]).stdout
+    assert "brown" in text
+
+
+@needs_tools
+def test_bitonal_no_ocr_leaves_text_layer_alone(tmp_path: Path) -> None:
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_bitonal_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 0
+    assert shrinkpdf.run(["pdftotext", str(out), "-"]).stdout.strip() == ""
 
 
 @needs_tools
@@ -248,8 +405,9 @@ def test_bitonal_refuses_output_when_render_differs(tmp_path: Path, monkeypatch)
     make_bitonal_pdf(src)
     real = shrinkpdf.decode_1bit
     monkeypatch.setattr(shrinkpdf, "decode_1bit",
-                        lambda obj, scratch: ImageChops.invert(real(obj, scratch).convert("L")).convert("1"))
-    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 1
+                        lambda obj, scratch, workdir: ImageChops.invert(
+                            real(obj, scratch, workdir).convert("L")).convert("1"))
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 1
     assert not out.exists()
 
 
@@ -281,6 +439,22 @@ def test_mrc_converts_paper_pages_over_size_limit_but_keeps_plate(tmp_path: Path
     assert page_filters[0] == {"/JBIG2Decode"}
     assert "/JPXDecode" in page_filters[1]
     assert page_filters[2] == {"/JBIG2Decode"}
+
+
+@needs_tools
+def test_mrc_keeps_page_with_small_colour_illustration(tmp_path: Path) -> None:
+    """A vignette in a tiny background layer must not be thrown away."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_mrc_pdf(src, vignette_page=2)
+    inv = shrinkpdf.parse_image_list(shrinkpdf.run(["pdfimages", "-list", str(src)]).stdout)
+    assert inv[3].images[0]["size"] < 40 * 1024, "fixture should be small"
+    assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2", "-m", "mrc"]) == 0
+    with pikepdf.open(out) as pdf:
+        page_filters = [
+            {str(x.get("/Filter")) for x in page.images.values()} for page in pdf.pages
+        ]
+    assert page_filters[:2] == [{"/JBIG2Decode"}, {"/JBIG2Decode"}]
+    assert "/JPXDecode" in page_filters[2]
 
 
 @needs_tools

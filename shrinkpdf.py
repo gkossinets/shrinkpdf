@@ -8,18 +8,20 @@ mrc      Internet Archive scans use mixed raster content: each page has a JPEG20
          holding the text. IA encodes the mask in generic JBIG2 mode with inverted
          polarity, which defeats symbol matching. This mode keeps only the mask on
          plain text pages, normalises polarity, re-encodes everything in symbol mode,
-         keeps colour pages (covers, plates) untouched, and re-OCRs with ocrmypdf.
+         keeps pages whose background shows anything but paper (covers, plates,
+         illustrations) untouched, and re-OCRs with ocrmypdf.
          Lossy: paper tone and ink colour are dropped on converted pages.
 
 bitonal  Black-and-white scans stored as CCITT G4, Flate or uncompressed 1-bit
          images. Each such image is replaced in place by JBIG2 symbol-mode data with
          a shared glyph dictionary. Page structure, text layer, bookmarks and any
-         greyscale/colour images are untouched. Every page is then rendered before
-         and after and compared; the output is not written if any page differs.
+         greyscale/colour images are untouched. Pages without text get an OCR
+         layer. Every page is then rendered before and after and compared; the
+         output is not written if any page differs.
 
 Requires: pdfimages, pdfinfo, pdftoppm (poppler), magick (ImageMagick),
-jbig2 + jbig2topdf.py (jbig2enc), qpdf, ocrmypdf (mrc mode), pikepdf + Pillow
-(bitonal mode).
+jbig2 + jbig2topdf.py (jbig2enc), qpdf, ocrmypdf (unless --no-ocr), pikepdf +
+Pillow (bitonal mode).
 """
 
 import argparse
@@ -58,15 +60,21 @@ SKIP_FILTERS = {"/JBIG2Decode", "/DCTDecode", "/JPXDecode"}
 # re-encode and render check would save almost nothing. -m bitonal overrides it.
 MIN_BITONAL_BYTES = 2 * 1024**2
 
-# Plain-paper test for mrc colour layers that exceed --color-threshold. IA stores
-# some pages (often front matter) with a full-resolution background, which is large
-# even when it holds only paper grain. Calibrated on an IA scan: paper backgrounds had
-# 0.0% of thumbnail pixels off the median colour by more than 32 levels; covers had
-# 14-45%, with dark median colours.
-PAPER_THUMBNAIL = 200        # px, longest side; downscaling averages out grain
-PAPER_DEVIATION = 32         # levels a pixel may differ from the paper colour
-PAPER_MAX_FRACTION = 0.005   # share of pixels allowed to differ
-PAPER_MIN_LEVEL = 160        # darkest channel of the paper colour; darker is not paper
+# Plain-paper test for every mrc background layer. Size says nothing either way: an
+# illustrated IA book kept watercolour vignettes in 4-15 KB backgrounds, while a
+# plain-text IA book had 20-25 KB backgrounds of yellowed paper with show-through.
+# Calibrated 2026-12-10 on 7 IA books, 64 px thumbnails:
+#   tone:   text pages 0-2.8% of pixels off the paper colour by > 40 levels;
+#           illustrations, photos, covers 5.9-80%.
+#   colour: text pages 0.0% off the paper's chromaticity by > 0.03 (yellowing and
+#           show-through change brightness, not hue); colour vignettes and coloured
+#           headings 0.3-53%.
+PAPER_THUMBNAIL = 64              # px, longest side; averages out grain and show-through
+PAPER_DEVIATION = 40              # levels a pixel may differ from the paper colour
+PAPER_MAX_FRACTION = 0.04         # share of pixels allowed to differ in tone
+PAPER_CHROMA_DEVIATION = 0.03     # chromaticity (r/sum, g/sum) a pixel may differ by
+PAPER_MAX_CHROMA_FRACTION = 0.002 # share of pixels allowed to differ in hue
+PAPER_MIN_LEVEL = 120             # darkest channel of the paper colour; darker is a cover
 
 
 @dataclass
@@ -120,6 +128,8 @@ def parse_image_list(listing: str) -> dict[int, PageImages]:
             "enc": cols[8],
             "xppi": int(cols[12]),
             "size": parse_size(cols[14]),
+            # A soft mask shares its object ID with the image it belongs to.
+            "object": int(cols[10]),
             # Position on the page, which is the file number `pdfimages -f p -l p` assigns.
             "index": len(page.smasks) + len(page.images),
         }
@@ -146,60 +156,77 @@ def is_mrc_layout(info: PageImages) -> bool:
     return len(info.smasks) == 1 and info.smasks[0]["bpc"] == 1
 
 
+def backgrounds(info: PageImages) -> list[dict]:
+    """An MRC page's images other than the masked foreground, i.e. its background layers.
+
+    The foreground only carries ink colour through the mask; anything worth keeping in
+    colour (illustrations, photos, covers) sits in the background.
+    """
+    masked = {m["object"] for m in info.smasks}
+    return [img for img in info.images if img["object"] not in masked]
+
+
 def plan_pages(
     n_pages: int,
     inventory: dict[int, PageImages],
-    color_threshold: int,
     keep: set[int],
-    looks_plain: Callable[[int, list[dict]], bool] | None = None,
+    looks_plain: Callable[[int, list[dict]], bool],
 ) -> tuple[list[int], list[int]]:
     """Split pages into (convert, keep_original) for mrc mode.
 
-    A page is converted only if it has exactly one 1-bit mask and none of its
-    other images exceed `color_threshold` bytes (which would indicate a photo,
-    colour figure, or cover worth preserving), unless `looks_plain` clears the
-    oversized images as blank paper.
+    A page is converted only if it has exactly one 1-bit mask, is not in `keep`, and
+    `looks_plain` judges its background layers to be blank paper.
 
     Args:
         n_pages: Number of pages in the document.
         inventory: Per-page images from `parse_image_list`.
-        color_threshold: Largest colour layer, in bytes, accepted without a closer look.
         keep: Pages to leave untouched regardless.
-        looks_plain: Optional second opinion for pages that fail only the size test,
-            called with the page number and its oversized images. If it returns True
-            the page is converted after all.
+        looks_plain: Called with the page number and its background images; True if
+            they hold nothing but paper.
     """
     convert, original = [], []
     for p in range(1, n_pages + 1):
         info = inventory.get(p, PageImages())
-        oversized = [img for img in info.images if img["size"] > color_threshold]
-        is_mrc_text = is_mrc_layout(info) and p not in keep and (
-            not oversized or (looks_plain is not None and looks_plain(p, oversized))
-        )
+        is_mrc_text = (is_mrc_layout(info) and p not in keep
+                       and looks_plain(p, backgrounds(info)))
         (convert if is_mrc_text else original).append(p)
     return convert, original
 
 
+def chromaticity(px: tuple[int, ...]) -> tuple[float, float]:
+    """Brightness-independent colour of an RGB pixel."""
+    total = sum(px) + 1
+    return px[0] / total, px[1] / total
+
+
 def is_plain_paper(img: "Image.Image") -> bool:
-    """True if an image is a light, near-uniform colour, i.e. blank paper.
+    """True if an image is blank paper: light, and nearly uniform in tone and hue.
 
     Args:
         img: A background layer, any mode and size.
 
     Returns:
-        False for anything with visible content (photos, covers, dark or saturated fills).
+        False for anything with visible content (illustrations, photos, coloured
+        headings, dark or saturated covers).
     """
     thumb = img.convert("RGB")
     thumb.thumbnail((PAPER_THUMBNAIL, PAPER_THUMBNAIL))
     pixels = list(thumb.getdata())
-    paper = [sorted(channel)[len(channel) // 2] for channel in zip(*pixels)]
+    paper = tuple(sorted(channel)[len(channel) // 2] for channel in zip(*pixels))
     if min(paper) < PAPER_MIN_LEVEL:
         return False
-    off = sum(
+    off_tone = sum(
         1 for px in pixels
         if max(abs(c - ref) for c, ref in zip(px, paper)) > PAPER_DEVIATION
     )
-    return off / len(pixels) <= PAPER_MAX_FRACTION
+    paper_hue = chromaticity(paper)
+    off_hue = sum(
+        1 for px in pixels
+        if max(abs(c - ref) for c, ref in zip(chromaticity(px), paper_hue))
+        > PAPER_CHROMA_DEVIATION
+    )
+    return (off_tone / len(pixels) <= PAPER_MAX_FRACTION
+            and off_hue / len(pixels) <= PAPER_MAX_CHROMA_FRACTION)
 
 
 def images_look_plain(pdf: Path, page: int, images: list[dict], workdir: Path) -> bool:
@@ -293,26 +320,22 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
     Returns True if the output was written.
     """
     keep = {int(x) for x in args.keep.split(",") if x.strip()}
-    rescued: list[int] = []
+    to_check = [p for p in range(1, n_pages + 1)
+                if p not in keep and is_mrc_layout(inventory.get(p, PageImages()))]
+    if to_check:
+        log(f"checking {len(to_check)} page backgrounds for illustrations")
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        verdicts = dict(zip(to_check, pool.map(
+            lambda p: images_look_plain(src, p, backgrounds(inventory[p]), work), to_check
+        )))
 
-    def looks_plain(page: int, images: list[dict]) -> bool:
-        plain = images_look_plain(src, page, images, work)
-        if plain:
-            rescued.append(page)
-        return plain
-
-    convert, original = plan_pages(n_pages, inventory, args.color_threshold * 1024, keep,
-                                   looks_plain)
+    convert, original = plan_pages(n_pages, inventory, keep, lambda p, _: verdicts[p])
     if not convert:
         log("no Internet Archive MRC text pages found")
         suggest_pdfsizeopt()
         return False
     log(f"{n_pages} pages: re-encoding {len(convert)}, keeping {len(original)} untouched"
         + (f" ({', '.join(map(str, original))})" if len(original) <= 20 else ""))
-    if rescued:
-        log(f"{len(rescued)} pages have a colour layer over {args.color_threshold} KB but "
-            f"look like plain paper; re-encoding them"
-            + (f" ({', '.join(map(str, rescued))})" if len(rescued) <= 20 else ""))
 
     log("extracting masks")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -373,37 +396,75 @@ def is_bitonal_candidate(obj) -> bool:
             and str(obj.get("/ColorSpace", "")) in ("/DeviceGray", "/CalGray"))
 
 
-def has_custom_decode(obj) -> bool:
-    """True if the image has a non-default /Decode array (we skip those to stay exact)."""
-    d = obj.get("/Decode")
-    return d is not None and [float(x) for x in d] != [0.0, 1.0]
+def gray_copy(obj, dest):
+    """Copy a 1-bit image or stencil mask into `dest` as a plain DeviceGray image.
 
-
-def decode_1bit(obj, scratch):
-    """Decode a 1-bit image or stencil mask to a PIL mode-"1" image of its raw samples.
-
-    pikepdf cannot decode stencil masks (no colour space), so those are copied into
-    `scratch` (a throwaway pikepdf.Pdf) as an equivalent DeviceGray image. Sample
-    values are identical: stencil 0 = painted, DeviceGray 0 = black.
+    The copy has the same compressed data but no /Decode and no /ImageMask, so
+    decoding it yields the raw samples whatever they mean on the page. pikepdf
+    cannot decode stencil masks at all (no colour space).
     """
     import pikepdf
+
+    tmp = pikepdf.Stream(dest, obj.read_raw_bytes())
+    for key in ("/Filter", "/DecodeParms", "/Width", "/Height"):
+        if key in obj:
+            # Re-parse from PDF syntax: a fresh direct object, not tied to the source file.
+            val = obj[key]
+            if isinstance(val, pikepdf.Object):
+                val = pikepdf.Object.parse(val.unparse(resolved=True))
+            tmp[key] = val
+    tmp["/Type"] = pikepdf.Name.XObject
+    tmp["/Subtype"] = pikepdf.Name.Image
+    tmp["/ColorSpace"] = pikepdf.Name.DeviceGray
+    tmp["/BitsPerComponent"] = 1
+    return tmp
+
+
+def decode_with_poppler(obj, workdir: Path) -> "Image.Image":
+    """Decode a 1-bit image via pdfimages, for CCITT variants pikepdf refuses.
+
+    pikepdf cannot read CCITT data with /EncodedByteAlign, or behind another filter
+    such as ASCII85Decode; poppler handles both. The image goes alone into a
+    one-page PDF so pdfimages' output is unambiguous.
+    """
+    import pikepdf
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory(dir=workdir) as d:
+        one = pikepdf.new()
+        img = gray_copy(obj, one)
+        page = pikepdf.Dictionary(
+            Type=pikepdf.Name.Page, MediaBox=[0, 0, 1, 1],
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=one.make_indirect(img))),
+            Contents=one.make_indirect(pikepdf.Stream(one, b"q 1 0 0 1 0 0 cm /Im0 Do Q")),
+        )
+        one.pages.append(pikepdf.Page(page))
+        one.save(Path(d) / "one.pdf")
+        run(["pdfimages", str(Path(d) / "one.pdf"), str(Path(d) / "x")])
+        with Image.open(Path(d) / "x-000.pbm") as im:
+            return im.convert("1")
+
+
+def decode_1bit(obj, scratch, workdir: Path) -> "Image.Image":
+    """Decode a 1-bit image or stencil mask to a PIL mode-"1" image of its raw samples.
+
+    Raw means /Decode is ignored: the re-encoded stream keeps the original /Decode,
+    so samples, not appearance, must survive the round trip.
+
+    Args:
+        obj: The image stream.
+        scratch: A throwaway pikepdf.Pdf to hold decodable copies.
+        workdir: Directory for temporary files if poppler has to decode it.
+    """
     from pikepdf import PdfImage
 
-    if obj.get("/ImageMask", False):
-        tmp = pikepdf.Stream(scratch, obj.read_raw_bytes())
-        for key in ("/Filter", "/DecodeParms", "/Width", "/Height"):
-            if key in obj:
-                # Re-parse from PDF syntax: a fresh direct object, not tied to the source file.
-                val = obj[key]
-                if isinstance(val, pikepdf.Object):
-                    val = pikepdf.Object.parse(val.unparse(resolved=True))
-                tmp[key] = val
-        tmp["/Type"] = pikepdf.Name.XObject
-        tmp["/Subtype"] = pikepdf.Name.Image
-        tmp["/ColorSpace"] = pikepdf.Name.DeviceGray
-        tmp["/BitsPerComponent"] = 1
-        obj = tmp
-    img = PdfImage(obj).as_pil_image()
+    try:
+        img = PdfImage(gray_copy(obj, scratch)).as_pil_image()
+    except Exception:
+        # pikepdf raises UnsupportedImageTypeError for some CCITT parameters and
+        # AttributeError for a null entry in /DecodeParms. Poppler reads both; the
+        # render check afterwards still guards the result.
+        img = decode_with_poppler(obj, workdir)
     return img if img.mode == "1" else img.convert("1")
 
 
@@ -442,30 +503,22 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
     import pikepdf
 
     pdf = pikepdf.open(src)
-    candidates, skipped = [], 0
-    for obj in pdf.objects:
-        if is_bitonal_candidate(obj):
-            if has_custom_decode(obj):
-                skipped += 1
-            else:
-                candidates.append(obj)
-    if skipped:
-        log(f"skipping {skipped} images with a custom /Decode array")
+    candidates = [obj for obj in pdf.objects if is_bitonal_candidate(obj)]
     if not candidates:
         log("no 1-bit images to re-encode")
         suggest_pdfsizeopt()
         return False
     log(f"{n_pages} pages: re-encoding {len(candidates)} 1-bit images")
 
-    # Decode each image to PBM. PIL mode "1" keeps the sample values (0 = black for
-    # DeviceGray, 0 = painted for stencil masks); JBIG2Decode maps JBIG2 black back to
-    # sample 0, so the round trip preserves what is drawn.
+    # Decode each image to PBM. PIL mode "1" keeps the raw sample values; JBIG2Decode
+    # maps JBIG2 black back to sample 0, and each stream keeps its /Decode, so the
+    # round trip preserves what is drawn.
     log("decoding images")
     pbms = []
     scratch = pikepdf.new()
     for i, obj in enumerate(candidates):
         path = work / f"img{i:05d}.pbm"
-        decode_1bit(obj, scratch).save(path)
+        decode_1bit(obj, scratch, work).save(path)
         pbms.append(path)
 
     log(f"encoding JBIG2 (symbol mode, batches of {args.batch})")
@@ -486,13 +539,21 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
             data = (work / f"b{b:03d}.{k:04d}").read_bytes()
             obj.write(data, filter=pikepdf.Name.JBIG2Decode,
                       decode_parms=pikepdf.Dictionary(JBIG2Globals=globals_ref))
-            if "/Decode" in obj:
-                del obj["/Decode"]
 
     staged = work / "staged.pdf"
     pdf.save(staged, object_stream_mode=pikepdf.ObjectStreamMode.generate,
              compress_streams=True, recompress_flate=True)
     pdf.close()
+
+    if not args.no_ocr:
+        log("adding OCR text layer to pages without text")
+        ocred = work / "ocr.pdf"
+        # --skip-text leaves pages that already have text alone; --optimize 0 and plain
+        # pdf output keep the JBIG2 streams as they are. OCR runs before the render
+        # check so the check covers the file that gets written.
+        run(["ocrmypdf", "--skip-text", "--optimize", "0", "--output-type", "pdf",
+             "-l", args.lang, "-j", str(args.jobs), str(staged), str(ocred)])
+        staged = ocred
 
     log(f"verifying: rendering all pages at {args.verify_dpi} dpi before and after")
     render_pages(src, work / "before", n_pages, args.jobs, args.verify_dpi)
@@ -534,15 +595,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--keep-temp", action="store_true", help="keep the working directory")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
 
+    ap.add_argument("-l", "--lang", default="eng", help="OCR language(s) for tesseract (default: eng)")
+    ap.add_argument("--no-ocr", action="store_true", help="skip adding a text layer")
+
     mrc = ap.add_argument_group("mrc mode")
-    mrc.add_argument(
-        "-c", "--color-threshold", type=int, default=40,
-        help="look closer at pages whose colour layer exceeds this many KB, and keep them "
-             "untouched unless it is plain paper (default: 40)",
-    )
     mrc.add_argument("-k", "--keep", default="", help="comma-separated pages to keep untouched")
-    mrc.add_argument("-l", "--lang", default="eng", help="OCR language(s) for tesseract (default: eng)")
-    mrc.add_argument("--no-ocr", action="store_true", help="skip adding a text layer")
 
     bit = ap.add_argument_group("bitonal mode")
     bit.add_argument("--batch", type=int, default=200,
@@ -584,8 +641,8 @@ def main(argv: list[str]) -> int:
             return 1
         log(f"mode: {mode}")
 
-    tools = COMMON_TOOLS + (MRC_TOOLS + ([] if args.no_ocr else ["ocrmypdf"])
-                            if mode == "mrc" else BITONAL_TOOLS)
+    tools = (COMMON_TOOLS + (MRC_TOOLS if mode == "mrc" else BITONAL_TOOLS)
+             + ([] if args.no_ocr else ["ocrmypdf"]))
     missing = [t for t in tools if not shutil.which(t)]
     if missing:
         log(f"missing tools: {', '.join(missing)}")
