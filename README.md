@@ -45,7 +45,7 @@ shrinkpdf --help
 
 Exit codes: `0` success, `1` nothing to do or verification failed, `2` bad input or missing tools.
 
-**A large book can take a long time.** On a 10-core Apple M1 Max, a 603-page `bitonal` book took about 10 minutes, and a 574-page `mrc` book took about 32 minutes, most of it OCR. Every page image is extracted and re-encoded, and symbol-mode JBIG2 compares glyph shapes across a whole batch of pages. On top of that, `mrc` mode runs OCR on every converted page, and `bitonal` mode renders every page twice to verify the output. These steps already run in parallel on all cores (`-j` sets the number). If you don't need a text layer, `--no-ocr` skips the OCR pass. To check the result before running on a whole book, try a short excerpt first:
+**A large book can take a long time.** On a 10-core Apple M1 Max, a 603-page `bitonal` book took about 10 minutes, and a 574-page `mrc` book took about 32 minutes, most of it OCR. Every page image is extracted and re-encoded, and symbol-mode JBIG2 compares glyph shapes across a whole batch of pages. On top of that, `mrc` mode runs OCR on every converted page, `bitonal` mode runs OCR on every page that has no text yet, and `bitonal` mode renders every page twice to verify the output. The 10-minute `bitonal` figure is for a scan that already had a text layer; one without can take as long as the `mrc` case. These steps already run in parallel on all cores (`-j` sets the number). If you don't need a text layer, `--no-ocr` skips the OCR pass. To check the result before running on a whole book, try a short excerpt first:
 
 ```zsh
 qpdf book.pdf --pages . 100-109 -- sample.pdf

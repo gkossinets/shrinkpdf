@@ -63,7 +63,8 @@ MIN_BITONAL_BYTES = 2 * 1024**2
 # Plain-paper test for every mrc background layer. Size says nothing either way: an
 # illustrated IA book kept watercolour vignettes in 4-15 KB backgrounds, while a
 # plain-text IA book had 20-25 KB backgrounds of yellowed paper with show-through.
-# Calibrated 2026-12-10 on 7 IA books, 64 px thumbnails:
+# Calibrated 2026-12-10 on 7 IA books, then checked against all 27 IA books in a
+# library batch; 64 px thumbnails:
 #   tone:   text pages 0-2.8% of pixels off the paper colour by > 40 levels;
 #           illustrations, photos, covers 5.9-80%.
 #   colour: text pages 0.0% off the paper's chromaticity by > 0.03 (yellowing and
@@ -126,8 +127,12 @@ def parse_size(text: str) -> int:
 def parse_image_list(listing: str) -> dict[int, PageImages]:
     """Parse `pdfimages -list` output into a per-page inventory."""
     pages: dict[int, PageImages] = {}
+    inline: dict[int, int] = {}   # per page; pdfimages extracts and numbers these too
     for line in listing.splitlines()[2:]:
         cols = line.split()
+        if "[inline]" in cols:
+            inline[int(cols[0])] = inline.get(int(cols[0]), 0) + 1
+            continue
         if len(cols) < 16:
             continue
         page = pages.setdefault(int(cols[0]), PageImages())
@@ -142,7 +147,7 @@ def parse_image_list(listing: str) -> dict[int, PageImages]:
             # A soft mask shares its object ID with the image it belongs to.
             "object": int(cols[10]),
             # Position on the page, which is the file number `pdfimages -f p -l p` assigns.
-            "index": len(page.smasks) + len(page.images),
+            "index": len(page.smasks) + len(page.images) + inline.get(int(cols[0]), 0),
         }
         (page.smasks if entry["type"] == "smask" else page.images).append(entry)
     return pages
@@ -220,6 +225,9 @@ def is_plain_paper(img: "Image.Image") -> bool:
         False for anything with visible content (illustrations, photos, coloured
         headings, dark or saturated covers).
     """
+    if img.mode in ("I;16", "I;16B", "I;16L", "I"):
+        # Pillow clips these to 255 when converting to RGB; scale 16-bit to 8-bit first.
+        img = img.point(lambda v: v / 256).convert("L")
     thumb = img.convert("RGB")
     thumb.thumbnail((PAPER_THUMBNAIL, PAPER_THUMBNAIL))
     mx, my = round(thumb.width * PAPER_MARGIN), round(thumb.height * PAPER_MARGIN)
@@ -276,9 +284,9 @@ def detect_mode(n_pages: int, inventory: dict[int, PageImages],
                 min_bitonal_bytes: int = MIN_BITONAL_BYTES) -> str | None:
     """Pick 'mrc' if most pages are IA-style MRC, else 'bitonal' if there are enough 1-bit images.
 
-    MRC is recognised by page structure alone. Colour-layer size decides which pages
-    get converted, not what kind of book this is: IA books can have large backgrounds
-    on many pages that are still plain paper.
+    MRC is recognised by page structure alone, not colour-layer size: IA books can have
+    large backgrounds on many pages that are still plain paper. Which pages get
+    converted is decided later, by looking at each background (see `is_plain_paper`).
 
     Args:
         n_pages: Number of pages in the document.
@@ -479,10 +487,12 @@ def decode_1bit(obj, scratch, workdir: Path) -> "Image.Image":
 
     try:
         img = PdfImage(gray_copy(obj, scratch)).as_pil_image()
+        # CCITT comes back as a lazy TIFF; decode now so libtiff errors land here.
+        img.load()
     except Exception:
         # pikepdf raises UnsupportedImageTypeError for some CCITT parameters and
-        # AttributeError for a null entry in /DecodeParms. Poppler reads both; the
-        # render check afterwards still guards the result.
+        # AttributeError for a null entry in /DecodeParms; libtiff fails on some G3
+        # data. Poppler reads all of these; the render check still guards the result.
         img = decode_with_poppler(obj, workdir)
     return img if img.mode == "1" else img.convert("1")
 
@@ -570,9 +580,15 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
         # --skip-text leaves pages that already have text alone; --optimize 0 and plain
         # pdf output keep the JBIG2 streams as they are. OCR runs before the render
         # check so the check covers the file that gets written.
-        run(["ocrmypdf", "--skip-text", "--optimize", "0", "--output-type", "pdf",
-             "-l", args.lang, "-j", str(args.jobs), str(staged), str(ocred)])
-        staged = ocred
+        try:
+            run(["ocrmypdf", "--skip-text", "--optimize", "0", "--output-type", "pdf",
+                 "-l", args.lang, "-j", str(args.jobs), str(staged), str(ocred)])
+            staged = ocred
+        except RuntimeError as e:
+            # ocrmypdf refuses signed PDFs, XFA forms and some encrypted files; the
+            # JBIG2 saving doesn't depend on it, so keep it and say so.
+            first = str(e).strip().splitlines()[-1][:200]
+            log(f"warning: OCR failed, writing output without a new text layer ({first})")
 
     log(f"verifying: rendering all pages at {args.verify_dpi} dpi before and after")
     render_pages(src, work / "before", n_pages, args.jobs, args.verify_dpi)
@@ -661,7 +677,7 @@ def main(argv: list[str]) -> int:
         log(f"mode: {mode}")
 
     tools = (COMMON_TOOLS + (MRC_TOOLS if mode == "mrc" else BITONAL_TOOLS)
-             + ([] if args.no_ocr else ["ocrmypdf"]))
+             + ([] if args.no_ocr else ["ocrmypdf", "tesseract"]))
     missing = [t for t in tools if not shutil.which(t)]
     if missing:
         log(f"missing tools: {', '.join(missing)}")

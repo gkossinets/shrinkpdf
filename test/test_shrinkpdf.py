@@ -58,6 +58,22 @@ def test_parse_image_list_groups_by_page() -> None:
     assert inv[3].images[0]["enc"] == "ccitt" and not inv[3].smasks
 
 
+def test_parse_image_list_counts_inline_images_in_file_numbering() -> None:
+    """pdfimages extracts inline images too, so they must shift later indexes."""
+    listing = """\
+page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio
+--------------------------------------------------------------------------------------------
+   1     0 image      10    10  rgb     3   8  image  no   [inline]      72    72   12B 4.0%
+   1     1 image     632  1014  rgb     3   8  jpx    no       945  0   120   120  742B 0.0%
+   1     2 image    1896  3044  rgb     3   8  jpx    no       947  0   360   360 7724B 0.0%
+   1     3 smask    1896  3044  gray    1   1  jbig2  no       947  0   360   360 14.1K 2.0%
+"""
+    inv = shrinkpdf.parse_image_list(listing)
+    assert [img["index"] for img in inv[1].images] == [1, 2]
+    assert inv[1].smasks[0]["index"] == 3
+    assert [img["index"] for img in shrinkpdf.backgrounds(inv[1])] == [1]
+
+
 def test_plan_pages_checks_every_background_whatever_its_size() -> None:
     """Small colour layers can hold illustrations, so size alone decides nothing."""
     inv = shrinkpdf.parse_image_list(LISTING)
@@ -144,6 +160,13 @@ def test_is_plain_paper_ignores_stain_at_page_edge() -> None:
     assert shrinkpdf.is_plain_paper(img)
 
 
+def test_is_plain_paper_sees_content_in_16_bit_background() -> None:
+    """Pillow clips 16-bit greys to white on convert("RGB"); scale them first."""
+    img = Image.new("I;16", (300, 450), 60000)
+    ImageDraw.Draw(img).rectangle([100, 100, 200, 250], fill=8000)
+    assert not shrinkpdf.is_plain_paper(img)
+
+
 def test_is_plain_paper_accepts_greyish_paper() -> None:
     """Some IA backgrounds are a dull mid grey; that is still paper."""
     assert shrinkpdf.is_plain_paper(noisy((150, 145, 141)))
@@ -221,14 +244,15 @@ def add_page(pdf: pikepdf.Pdf, xobjects: dict[str, pikepdf.Stream], ops: bytes) 
     pdf.pages.append(pikepdf.Page(page))
 
 
-def ccitt_g4(img: Image.Image, byte_align: bool, workdir: Path) -> bytes:
-    """CCITT G4 data for a mode-"1" image, encoded by Ghostscript (which, unlike
-    libtiff, can write the /EncodedByteAlign variant some scanners produce)."""
+def ccitt_g4(img: Image.Image, byte_align: bool, workdir: Path, k: int = -1) -> bytes:
+    """CCITT data for a mode-"1" image (G4 by default, G3 with k >= 0), encoded by
+    Ghostscript, which unlike libtiff can write the /EncodedByteAlign variant some
+    scanners produce."""
     raw, out = workdir / "ccitt.raw", workdir / "ccitt.g4"
     raw.write_bytes(img.tobytes())
     align = "true" if byte_align else "false"
     # BlackIs1 false: 0 bits are black, as PIL packs mode "1".
-    ps = (f"({out}) (w) file << /K -1 /Columns {img.width} /Rows {img.height} "
+    ps = (f"({out}) (w) file << /K {k} /Columns {img.width} /Rows {img.height} "
           f"/EncodedByteAlign {align} /BlackIs1 false >> /CCITTFaxEncode filter "
           # Row by row: PostScript strings max out at 64 KB.
           f"({raw}) (r) file {img.height} {{ 2 copy {(img.width + 7) // 8} string "
@@ -238,10 +262,10 @@ def ccitt_g4(img: Image.Image, byte_align: bool, workdir: Path) -> bytes:
 
 
 def ccitt_stream(pdf: pikepdf.Pdf, img: Image.Image, workdir: Path, stencil: bool,
-                 byte_align: bool = False, ascii85: bool = False) -> pikepdf.Stream:
+                 byte_align: bool = False, ascii85: bool = False, k: int = -1) -> pikepdf.Stream:
     """CCITT G4 1-bit image or stencil mask, optionally in the forms pikepdf can't decode."""
-    data = ccitt_g4(img, byte_align, workdir)
-    parms = pikepdf.Dictionary(K=-1, Columns=img.width, Rows=img.height)
+    data = ccitt_g4(img, byte_align, workdir, k)
+    parms = pikepdf.Dictionary(K=k, Columns=img.width, Rows=img.height)
     if byte_align:
         parms.EncodedByteAlign = True
     if ascii85:
@@ -368,6 +392,21 @@ def test_bitonal_reencodes_ccitt_pikepdf_cannot_read(tmp_path: Path) -> None:
     assert filters_in(out) == {"/JBIG2Decode"}
 
 
+@needs_tools
+@needs_gs
+def test_decode_1bit_falls_back_when_libtiff_fails_late(tmp_path: Path) -> None:
+    """pikepdf hands CCITT to libtiff lazily; Ghostscript-made G3 data only fails on
+    first pixel access, which must still happen inside the fallback."""
+    expected = text_bitmap(5)
+    pdf = pikepdf.new()   # must outlive the streams made in it
+    # K=0 (1-D G3) is the reviewed case; Ghostscript's K>0 output is rejected by
+    # poppler's renderer as well, so it can't serve as a fixture.
+    for k in (0,):
+        obj = ccitt_stream(pdf, expected, tmp_path, stencil=False, k=k)
+        got = shrinkpdf.decode_1bit(obj, pikepdf.new(), tmp_path)
+        assert got.tobytes() == expected.tobytes(), k
+
+
 def test_decode_1bit_returns_raw_samples_despite_decode_array(tmp_path: Path) -> None:
     pdf = pikepdf.new()
     samples = text_bitmap(4)
@@ -400,6 +439,41 @@ def test_bitonal_adds_text_layer_when_source_has_none(tmp_path: Path) -> None:
     assert filters_in(out) == {"/JBIG2Decode"}
     text = shrinkpdf.run(["pdftotext", str(out), "-"]).stdout
     assert "brown" in text
+
+
+@needs_tools
+def test_bitonal_writes_output_without_text_when_ocr_fails(tmp_path: Path, monkeypatch,
+                                                           capsys) -> None:
+    """ocrmypdf refuses some inputs (signed PDFs, XFA forms); the JBIG2 saving stands."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_bitonal_pdf(src)
+    real_run = shrinkpdf.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ocrmypdf":
+            raise RuntimeError("ocrmypdf failed: DigitalSignatureError")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(shrinkpdf, "run", fake_run)
+    monkeypatch.setattr(shrinkpdf.shutil, "which", lambda t: "/bin/" + t)
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 0
+    assert filters_in(out) == {"/JBIG2Decode"}
+    assert "OCR failed" in capsys.readouterr().err
+
+
+@needs_tools
+@needs_ocr
+def test_bitonal_refuses_output_when_render_differs_with_ocr(tmp_path: Path,
+                                                             monkeypatch) -> None:
+    """The render check must run on the OCR'd file that gets written."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_bitonal_pdf(src)
+    real = shrinkpdf.decode_1bit
+    monkeypatch.setattr(shrinkpdf, "decode_1bit",
+                        lambda obj, scratch, workdir: ImageChops.invert(
+                            real(obj, scratch, workdir).convert("L")).convert("1"))
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 1
+    assert not out.exists()
 
 
 @needs_tools
@@ -500,7 +574,8 @@ def make_blank_pdf(path: Path) -> None:
 def test_unsupported_pdf_suggests_pdfsizeopt(tmp_path: Path, capsys, mode: str) -> None:
     src = tmp_path / "in.pdf"
     make_blank_pdf(src)
-    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", mode]) == 1
+    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", mode,
+                           "--no-ocr"]) == 1
     assert "pdfsizeopt" in capsys.readouterr().err
 
 
@@ -508,7 +583,7 @@ def test_unsupported_pdf_suggests_pdfsizeopt(tmp_path: Path, capsys, mode: str) 
 def test_forced_mrc_without_mrc_pages_suggests_pdfsizeopt(tmp_path: Path, capsys) -> None:
     src = tmp_path / "in.pdf"
     make_bitonal_pdf(src)
-    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", "mrc"]) == 1
+    assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", "mrc", "--no-ocr"]) == 1
     assert "pdfsizeopt" in capsys.readouterr().err
     assert not (tmp_path / "out.pdf").exists()
 
