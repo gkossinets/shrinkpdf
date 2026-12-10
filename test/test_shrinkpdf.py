@@ -273,12 +273,12 @@ def make_bitonal_pdf(path: Path) -> None:
 
 
 def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None,
-                 vignette_page: int | None = None) -> None:
+                 vignette_pages: tuple[int, ...] = ()) -> None:
     """Three IA-style pages: low-res background, foreground with an inverted 1-bit SMask.
 
     With `grain`, backgrounds carry scan noise, which makes them large like IA's
     full-resolution front-matter backgrounds. `plate_page` (0-based) gets a dark blue
-    cover instead of paper. `vignette_page` gets a small blue illustration in an
+    cover instead of paper. `vignette_pages` get a small blue illustration in an
     otherwise plain, small background.
     """
     pdf = pikepdf.new()
@@ -291,7 +291,7 @@ def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None,
             bg_img = noisy((245, 240, 230), bg_size, seed=i)
         else:
             bg_img = Image.new("RGB", bg_size, (245, 240, 230))
-        if i == vignette_page:
+        if i in vignette_pages:
             ImageDraw.Draw(bg_img).ellipse([180, 30, 230, 75], fill=(90, 140, 210))
         bg = jpx_stream(pdf, bg_img)
         fg = jpx_stream(pdf, Image.new("RGB", text.size, (20, 20, 20)))
@@ -457,7 +457,7 @@ def test_mrc_converts_paper_pages_over_size_limit_but_keeps_plate(tmp_path: Path
 def test_mrc_keeps_page_with_small_colour_illustration(tmp_path: Path) -> None:
     """A vignette in a tiny background layer must not be thrown away."""
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
-    make_mrc_pdf(src, vignette_page=2)
+    make_mrc_pdf(src, vignette_pages=(2,))
     inv = shrinkpdf.parse_image_list(shrinkpdf.run(["pdfimages", "-list", str(src)]).stdout)
     assert inv[3].images[0]["size"] < 40 * 1024, "fixture should be small"
     assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2", "-m", "mrc"]) == 0
@@ -467,6 +467,17 @@ def test_mrc_keeps_page_with_small_colour_illustration(tmp_path: Path) -> None:
         ]
     assert page_filters[:2] == [{"/JBIG2Decode"}, {"/JBIG2Decode"}]
     assert "/JPXDecode" in page_filters[2]
+
+
+@needs_tools
+def test_mrc_leaves_mostly_illustrated_book_alone(tmp_path: Path, capsys) -> None:
+    """When most pages are illustrated, converting the rest saves little and splits
+    the book's look; write nothing."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_mrc_pdf(src, vignette_pages=(0, 2))
+    assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2", "-m", "mrc"]) == 1
+    assert not out.exists()
+    assert "2 of 3 pages" in capsys.readouterr().err
 
 
 @needs_tools

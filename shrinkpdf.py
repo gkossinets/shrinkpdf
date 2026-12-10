@@ -81,6 +81,12 @@ PAPER_CHROMA_DEVIATION = 0.03     # chromaticity (r/sum, g/sum) a pixel may diff
 PAPER_MAX_CHROMA_FRACTION = 0.002 # share of pixels allowed to differ in hue
 PAPER_MIN_LUMA = 110              # paper darker than this is a cover or plate
 
+# If more than this share of an mrc book's pages hold illustrations, leave the whole
+# book alone: converting the rest saves little and turns coloured headings black.
+# Across 27 IA books (2026-12-10), one illustrated children's book scored 62%; the
+# next highest, an art history with plates, 17%.
+MRC_ILLUSTRATED_BOOK = 0.5
+
 
 @dataclass
 class PageImages:
@@ -335,6 +341,12 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
         verdicts = dict(zip(to_check, pool.map(
             lambda p: images_look_plain(src, p, backgrounds(inventory[p]), work), to_check
         )))
+
+    illustrated = [p for p, plain in verdicts.items() if not plain]
+    if verdicts and len(illustrated) > MRC_ILLUSTRATED_BOOK * len(verdicts):
+        log(f"{len(illustrated)} of {len(verdicts)} pages hold illustrations; "
+            f"leaving this illustrated book untouched")
+        return False
 
     convert, original = plan_pages(n_pages, inventory, keep, lambda p, _: verdicts[p])
     if not convert:
