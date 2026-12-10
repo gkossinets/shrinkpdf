@@ -49,7 +49,10 @@ def test_parse_image_list_groups_by_page() -> None:
     assert sorted(inv) == [1, 2, 3]
     assert len(inv[1].images) == 2 and len(inv[1].smasks) == 1
     assert inv[1].smasks[0] == {"type": "smask", "width": 2004, "height": 3016, "bpc": 1,
-                                "enc": "jbig2", "xppi": 360, "size": int(11.7 * 1024)}
+                                "enc": "jbig2", "xppi": 360, "size": int(11.7 * 1024),
+                                "index": 2}
+    assert [img["index"] for img in inv[1].images] == [0, 1]
+    assert inv[2].images[0]["index"] == 0
     assert inv[3].images[0]["enc"] == "ccitt" and not inv[3].smasks
 
 
@@ -60,6 +63,53 @@ def test_plan_pages_keeps_colour_and_requested_pages() -> None:
     assert (convert, original) == ([2], [1, 3])
     convert, original = shrinkpdf.plan_pages(3, inv, 100 * 1024, keep={2})
     assert (convert, original) == ([1], [2, 3])
+
+
+def test_plan_pages_converts_oversized_page_that_looks_plain() -> None:
+    """A big colour layer alone shouldn't keep a page if it is just paper."""
+    inv = shrinkpdf.parse_image_list(LISTING)
+    calls = []
+
+    def looks_plain(page: int, oversized: list[dict]) -> bool:
+        calls.append((page, [img["index"] for img in oversized]))
+        return True
+
+    convert, original = shrinkpdf.plan_pages(3, inv, 40 * 1024, set(), looks_plain)
+    assert (convert, original) == ([1, 2], [3])
+    # Only the page over the size limit is checked, and only its oversized image.
+    assert calls == [(1, [0])]
+    convert, _ = shrinkpdf.plan_pages(3, inv, 40 * 1024, set(), lambda p, imgs: False)
+    assert convert == [2]
+    # --keep still wins over the visual check.
+    convert, _ = shrinkpdf.plan_pages(3, inv, 40 * 1024, {1}, looks_plain)
+    assert convert == [2]
+
+
+def noisy(colour: tuple[int, int, int], size: tuple[int, int] = (600, 900),
+          spread: int = 12, seed: int = 0) -> Image.Image:
+    """A flat colour with per-pixel noise, like scanned paper grain."""
+    import random
+    rng = random.Random(seed)
+    img = Image.new("RGB", size)
+    img.putdata([tuple(max(0, min(255, c + rng.randint(-spread, spread))) for c in colour)
+                 for _ in range(size[0] * size[1])])
+    return img
+
+
+def test_is_plain_paper_accepts_cream_paper_with_grain() -> None:
+    assert shrinkpdf.is_plain_paper(noisy((232, 228, 210)))
+
+
+def test_is_plain_paper_rejects_page_with_photo() -> None:
+    img = noisy((232, 228, 210))
+    # A greyscale photo-like gradient over about 10% of the page.
+    photo = Image.linear_gradient("L").resize((180, 270)).convert("RGB")
+    img.paste(photo, (200, 300))
+    assert not shrinkpdf.is_plain_paper(img)
+
+
+def test_is_plain_paper_rejects_solid_dark_cover() -> None:
+    assert not shrinkpdf.is_plain_paper(noisy((20, 60, 110)))
 
 
 def test_qpdf_page_spec_interleaves_in_order() -> None:
@@ -136,12 +186,24 @@ def make_bitonal_pdf(path: Path) -> None:
     pdf.save(path)
 
 
-def make_mrc_pdf(path: Path) -> None:
-    """Three IA-style pages: low-res background, foreground with an inverted 1-bit SMask."""
+def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None) -> None:
+    """Three IA-style pages: low-res background, foreground with an inverted 1-bit SMask.
+
+    With `grain`, backgrounds carry scan noise, which makes them large like IA's
+    full-resolution front-matter backgrounds. `plate_page` (0-based) gets a dark blue
+    cover instead of paper.
+    """
     pdf = pikepdf.new()
     for i in range(3):
         text = text_bitmap(i)
-        bg = jpx_stream(pdf, Image.new("RGB", (text.width // 3, text.height // 3), (245, 240, 230)))
+        bg_size = (text.width // 3, text.height // 3)
+        if i == plate_page:
+            bg_img = noisy((20, 60, 110), bg_size, seed=i)
+        elif grain:
+            bg_img = noisy((245, 240, 230), bg_size, seed=i)
+        else:
+            bg_img = Image.new("RGB", bg_size, (245, 240, 230))
+        bg = jpx_stream(pdf, bg_img)
         fg = jpx_stream(pdf, Image.new("RGB", text.size, (20, 20, 20)))
         # Soft mask: 1 = opaque, so text pixels are 1 and paper is 0 (mostly black), like IA.
         fg.SMask = pdf.make_indirect(one_bit_stream(pdf, ImageChops.invert(text.convert("L")).convert("1"),
@@ -193,6 +255,23 @@ def test_mrc_rebuilds_pages_from_mask(tmp_path: Path) -> None:
     shrinkpdf.run(["pdftoppm", "-r", "30", "-gray", "-f", "1", "-l", "1", str(out), str(tmp_path / "r")])
     with Image.open(next(tmp_path.glob("r*.pgm"))) as page:
         assert sum(page.getdata()) / (page.width * page.height) > 200
+
+
+@needs_tools
+def test_mrc_converts_paper_pages_over_size_limit_but_keeps_plate(tmp_path: Path) -> None:
+    """Grainy paper backgrounds exceed the size limit; only the cover should survive."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_mrc_pdf(src, grain=True, plate_page=1)
+    inv = shrinkpdf.parse_image_list(shrinkpdf.run(["pdfimages", "-list", str(src)]).stdout)
+    assert all(inv[p].images[0]["size"] > 40 * 1024 for p in (1, 2, 3)), "fixture too small"
+    assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2", "-m", "mrc"]) == 0
+    with pikepdf.open(out) as pdf:
+        page_filters = [
+            {str(x.get("/Filter")) for x in page.images.values()} for page in pdf.pages
+        ]
+    assert page_filters[0] == {"/JBIG2Decode"}
+    assert "/JPXDecode" in page_filters[1]
+    assert page_filters[2] == {"/JBIG2Decode"}
 
 
 def make_blank_pdf(path: Path) -> None:

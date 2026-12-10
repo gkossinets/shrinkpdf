@@ -29,9 +29,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 __version__ = "0.1.0"
 
@@ -47,6 +52,16 @@ PDFSIZEOPT_HINT = (
 
 # Filters that already hold lossy or JBIG2 data; re-encoding them is out of scope.
 SKIP_FILTERS = {"/JBIG2Decode", "/DCTDecode", "/JPXDecode"}
+
+# Plain-paper test for mrc colour layers that exceed --color-threshold. IA stores
+# some pages (often front matter) with a full-resolution background, which is large
+# even when it holds only paper grain. Calibrated on an IA scan: paper backgrounds had
+# 0.0% of thumbnail pixels off the median colour by more than 32 levels; covers had
+# 14-45%, with dark median colours.
+PAPER_THUMBNAIL = 200        # px, longest side; downscaling averages out grain
+PAPER_DEVIATION = 32         # levels a pixel may differ from the paper colour
+PAPER_MAX_FRACTION = 0.005   # share of pixels allowed to differ
+PAPER_MIN_LEVEL = 160        # darkest channel of the paper colour; darker is not paper
 
 
 @dataclass
@@ -91,6 +106,7 @@ def parse_image_list(listing: str) -> dict[int, PageImages]:
         cols = line.split()
         if len(cols) < 16:
             continue
+        page = pages.setdefault(int(cols[0]), PageImages())
         entry = {
             "type": cols[2],
             "width": int(cols[3]),
@@ -99,8 +115,9 @@ def parse_image_list(listing: str) -> dict[int, PageImages]:
             "enc": cols[8],
             "xppi": int(cols[12]),
             "size": parse_size(cols[14]),
+            # Position on the page, which is the file number `pdfimages -f p -l p` assigns.
+            "index": len(page.smasks) + len(page.images),
         }
-        page = pages.setdefault(int(cols[0]), PageImages())
         (page.smasks if entry["type"] == "smask" else page.images).append(entry)
     return pages
 
@@ -120,24 +137,80 @@ def human(n: int) -> str:
 
 
 def plan_pages(
-    n_pages: int, inventory: dict[int, PageImages], color_threshold: int, keep: set[int]
+    n_pages: int,
+    inventory: dict[int, PageImages],
+    color_threshold: int,
+    keep: set[int],
+    looks_plain: Callable[[int, list[dict]], bool] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Split pages into (convert, keep_original) for mrc mode.
 
     A page is converted only if it has exactly one 1-bit mask and none of its
     other images exceed `color_threshold` bytes (which would indicate a photo,
-    colour figure, or cover worth preserving).
+    colour figure, or cover worth preserving), unless `looks_plain` clears the
+    oversized images as blank paper.
+
+    Args:
+        n_pages: Number of pages in the document.
+        inventory: Per-page images from `parse_image_list`.
+        color_threshold: Largest colour layer, in bytes, accepted without a closer look.
+        keep: Pages to leave untouched regardless.
+        looks_plain: Optional second opinion for pages that fail only the size test,
+            called with the page number and its oversized images. If it returns True
+            the page is converted after all.
     """
     convert, original = [], []
     for p in range(1, n_pages + 1):
         info = inventory.get(p, PageImages())
-        is_mrc_text = (
-            len(info.smasks) == 1
-            and info.smasks[0]["bpc"] == 1
-            and all(img["size"] <= color_threshold for img in info.images)
+        has_one_mask = len(info.smasks) == 1 and info.smasks[0]["bpc"] == 1
+        oversized = [img for img in info.images if img["size"] > color_threshold]
+        is_mrc_text = has_one_mask and p not in keep and (
+            not oversized or (looks_plain is not None and looks_plain(p, oversized))
         )
-        (convert if is_mrc_text and p not in keep else original).append(p)
+        (convert if is_mrc_text else original).append(p)
     return convert, original
+
+
+def is_plain_paper(img: "Image.Image") -> bool:
+    """True if an image is a light, near-uniform colour, i.e. blank paper.
+
+    Args:
+        img: A background layer, any mode and size.
+
+    Returns:
+        False for anything with visible content (photos, covers, dark or saturated fills).
+    """
+    thumb = img.convert("RGB")
+    thumb.thumbnail((PAPER_THUMBNAIL, PAPER_THUMBNAIL))
+    pixels = list(thumb.getdata())
+    paper = [sorted(channel)[len(channel) // 2] for channel in zip(*pixels)]
+    if min(paper) < PAPER_MIN_LEVEL:
+        return False
+    off = sum(
+        1 for px in pixels
+        if max(abs(c - ref) for c, ref in zip(px, paper)) > PAPER_DEVIATION
+    )
+    return off / len(pixels) <= PAPER_MAX_FRACTION
+
+
+def images_look_plain(pdf: Path, page: int, images: list[dict], workdir: Path) -> bool:
+    """Extract a page's images and check that each of `images` is plain paper."""
+    from PIL import Image
+
+    prefix = workdir / f"bg{page:05d}"
+    # Raw JPEG/JPEG 2000 streams: poppler's own JPX decode to PNG takes ~20 s per IA
+    # page, Pillow's takes ~0.5 s. Other encodings come out as PPM/PBM.
+    run(["pdfimages", "-f", str(page), "-l", str(page), "-j", "-jp2", str(pdf), str(prefix)])
+    try:
+        for img in images:
+            [path] = workdir.glob(f"{prefix.name}-{img['index']:03d}.*")
+            with Image.open(path) as im:
+                if not is_plain_paper(im):
+                    return False
+        return True
+    finally:
+        for f in workdir.glob(f"bg{page:05d}-*"):
+            f.unlink()
 
 
 def bitonal_bytes(inventory: dict[int, PageImages]) -> int:
@@ -199,13 +272,26 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
     Returns True if the output was written.
     """
     keep = {int(x) for x in args.keep.split(",") if x.strip()}
-    convert, original = plan_pages(n_pages, inventory, args.color_threshold * 1024, keep)
+    rescued: list[int] = []
+
+    def looks_plain(page: int, images: list[dict]) -> bool:
+        plain = images_look_plain(src, page, images, work)
+        if plain:
+            rescued.append(page)
+        return plain
+
+    convert, original = plan_pages(n_pages, inventory, args.color_threshold * 1024, keep,
+                                   looks_plain)
     if not convert:
         log("no Internet Archive MRC text pages found")
         suggest_pdfsizeopt()
         return False
     log(f"{n_pages} pages: re-encoding {len(convert)}, keeping {len(original)} untouched"
         + (f" ({', '.join(map(str, original))})" if len(original) <= 20 else ""))
+    if rescued:
+        log(f"{len(rescued)} pages have a colour layer over {args.color_threshold} KB but "
+            f"look like plain paper; re-encoding them"
+            + (f" ({', '.join(map(str, rescued))})" if len(rescued) <= 20 else ""))
 
     log("extracting masks")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -430,7 +516,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mrc = ap.add_argument_group("mrc mode")
     mrc.add_argument(
         "-c", "--color-threshold", type=int, default=40,
-        help="keep a page untouched if any colour layer exceeds this many KB (default: 40)",
+        help="look closer at pages whose colour layer exceeds this many KB, and keep them "
+             "untouched unless it is plain paper (default: 40)",
     )
     mrc.add_argument("-k", "--keep", default="", help="comma-separated pages to keep untouched")
     mrc.add_argument("-l", "--lang", default="eng", help="OCR language(s) for tesseract (default: eng)")
