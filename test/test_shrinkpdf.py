@@ -418,7 +418,7 @@ def test_decode_1bit_returns_raw_samples_despite_decode_array(tmp_path: Path) ->
 
 @needs_tools
 def test_bitonal_reencodes_images_with_inverted_decode(tmp_path: Path) -> None:
-    """/Decode [1 0] just swaps what the samples mean; keeping it keeps the page."""
+    """/Decode [1 0] images are flipped to black-on-white and lose their /Decode."""
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
     make_inverted_decode_pdf(src)
     assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal", "--no-ocr"]) == 0
@@ -427,7 +427,35 @@ def test_bitonal_reencodes_images_with_inverted_decode(tmp_path: Path) -> None:
         for page in pdf.pages:
             # page.images omits stencil masks; read the XObjects directly.
             [img] = [v for _, v in page.Resources.XObject.items()]
-            assert [float(x) for x in img.Decode] == [1.0, 0.0]
+            assert "/Decode" not in img
+
+
+def test_jbig2_input_is_black_on_white_for_inverted_decode(tmp_path: Path) -> None:
+    """Symbol mode on white-on-black input matches letter counters and page-sized
+    blobs across pages (seen on real /Decode [1 0] scans: filled-in o's, a page's
+    text swapped for another's). The encoder must get ink as sample 0, on white."""
+    pdf = pikepdf.new()
+    page = text_bitmap(6)
+    for stencil in (False, True):
+        inverted = ImageChops.invert(page.convert("L")).convert("1")
+        obj = one_bit_stream(pdf, inverted, stencil)
+        obj.Decode = pikepdf.Array([1, 0])
+        img, flipped = shrinkpdf.bitmap_for_jbig2(obj, pikepdf.new(), tmp_path)
+        assert flipped
+        assert img.tobytes() == page.tobytes()
+    plain = one_bit_stream(pdf, page, stencil=False)
+    img, flipped = shrinkpdf.bitmap_for_jbig2(plain, pikepdf.new(), tmp_path)
+    assert not flipped and img.tobytes() == page.tobytes()
+
+
+def test_bitonal_candidates_skip_unusual_decode_arrays() -> None:
+    """Only [0 1] and [1 0] are plain polarity; anything else is left alone."""
+    pdf = pikepdf.new()
+    obj = one_bit_stream(pdf, text_bitmap(0), stencil=False)
+    obj.Decode = pikepdf.Array([0, 0.5])
+    assert not shrinkpdf.is_bitonal_candidate(obj)
+    obj.Decode = pikepdf.Array([1, 0])
+    assert shrinkpdf.is_bitonal_candidate(obj)
 
 
 @needs_tools

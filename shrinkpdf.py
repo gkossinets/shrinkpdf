@@ -417,10 +417,25 @@ def is_bitonal_candidate(obj) -> bool:
         return False
     if set(filters_of(obj)) & SKIP_FILTERS:
         return False
+    if decode_polarity(obj) is None:
+        return False
     if obj.get("/ImageMask", False):
         return True
     return (obj.get("/BitsPerComponent") == 1
             and str(obj.get("/ColorSpace", "")) in ("/DeviceGray", "/CalGray"))
+
+
+def decode_polarity(obj) -> str | None:
+    """'normal' for no /Decode or [0 1], 'inverted' for [1 0], None for anything else."""
+    d = obj.get("/Decode")
+    if d is None:
+        return "normal"
+    values = [float(x) for x in d]
+    if values == [0.0, 1.0]:
+        return "normal"
+    if values == [1.0, 0.0]:
+        return "inverted"
+    return None
 
 
 def gray_copy(obj, dest):
@@ -497,6 +512,24 @@ def decode_1bit(obj, scratch, workdir: Path) -> "Image.Image":
     return img if img.mode == "1" else img.convert("1")
 
 
+def bitmap_for_jbig2(obj, scratch, workdir: Path) -> tuple["Image.Image", bool]:
+    """Decode an image for the JBIG2 encoder: ink as sample 0, on a white field.
+
+    With /Decode [1 0] the stored samples are white-on-black. Symbol mode on such a
+    bitmap treats the background as one giant glyph and matches letter counters, so
+    these are flipped here and must lose their /Decode when rewritten.
+
+    Returns:
+        The bitmap, and True if it was flipped.
+    """
+    from PIL import ImageChops
+
+    img = decode_1bit(obj, scratch, workdir)
+    if decode_polarity(obj) == "inverted":
+        return ImageChops.invert(img.convert("L")).convert("1"), True
+    return img, False
+
+
 def render_pages(pdf: Path, outdir: Path, n_pages: int, jobs: int, dpi: int) -> None:
     """Render all pages to greyscale PGMs, splitting page ranges across processes."""
     outdir.mkdir()
@@ -539,16 +572,18 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
         return False
     log(f"{n_pages} pages: re-encoding {len(candidates)} 1-bit images")
 
-    # Decode each image to PBM. PIL mode "1" keeps the raw sample values; JBIG2Decode
-    # maps JBIG2 black back to sample 0, and each stream keeps its /Decode, so the
-    # round trip preserves what is drawn.
+    # Decode each image to PBM with ink as sample 0. JBIG2Decode maps JBIG2 black back
+    # to sample 0, so the round trip preserves what is drawn once flipped images lose
+    # their /Decode [1 0].
     log("decoding images")
-    pbms = []
+    pbms, flipped = [], []
     scratch = pikepdf.new()
     for i, obj in enumerate(candidates):
         path = work / f"img{i:05d}.pbm"
-        decode_1bit(obj, scratch, work).save(path)
+        img, was_flipped = bitmap_for_jbig2(obj, scratch, work)
+        img.save(path)
         pbms.append(path)
+        flipped.append(was_flipped)
 
     log(f"encoding JBIG2 (symbol mode, batches of {args.batch})")
     batches = [range(s, min(s + args.batch, len(pbms))) for s in range(0, len(pbms), args.batch)]
@@ -568,6 +603,8 @@ def shrink_bitonal(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
             data = (work / f"b{b:03d}.{k:04d}").read_bytes()
             obj.write(data, filter=pikepdf.Name.JBIG2Decode,
                       decode_parms=pikepdf.Dictionary(JBIG2Globals=globals_ref))
+            if flipped[i]:
+                del obj["/Decode"]
 
     staged = work / "staged.pdf"
     pdf.save(staged, object_stream_mode=pikepdf.ObjectStreamMode.generate,
