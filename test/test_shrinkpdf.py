@@ -119,10 +119,11 @@ def test_qpdf_page_spec_interleaves_in_order() -> None:
 
 def test_detect_mode() -> None:
     inv = shrinkpdf.parse_image_list(LISTING)
-    assert shrinkpdf.detect_mode(3, inv, 100 * 1024) == "mrc"       # 2 of 3 MRC pages
-    assert shrinkpdf.detect_mode(5, inv, 100 * 1024) == "bitonal"   # MRC minority, has CCITT
+    # Page 1's 57 KB colour layer doesn't matter here: detection looks at page structure.
+    assert shrinkpdf.detect_mode(3, inv) == "mrc"       # 2 of 3 MRC pages
+    assert shrinkpdf.detect_mode(5, inv) == "bitonal"   # MRC minority, has CCITT
     only_mrc = {p: inv[p] for p in (1, 2)}
-    assert shrinkpdf.detect_mode(5, only_mrc, 100 * 1024) is None
+    assert shrinkpdf.detect_mode(5, only_mrc) is None
 
 
 # ---------------------------------------------------------------- PDF fixtures
@@ -272,6 +273,15 @@ def test_mrc_converts_paper_pages_over_size_limit_but_keeps_plate(tmp_path: Path
     assert page_filters[0] == {"/JBIG2Decode"}
     assert "/JPXDecode" in page_filters[1]
     assert page_filters[2] == {"/JBIG2Decode"}
+
+
+@needs_tools
+def test_auto_mode_detects_mrc_when_most_backgrounds_are_large(tmp_path: Path) -> None:
+    """Large paper backgrounds on most pages must not hide an IA scan from auto mode."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_mrc_pdf(src, grain=True)
+    assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2"]) == 0
+    assert filters_in(out) == {"/JBIG2Decode"}
 
 
 def make_blank_pdf(path: Path) -> None:

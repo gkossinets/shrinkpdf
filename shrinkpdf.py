@@ -136,6 +136,11 @@ def human(n: int) -> str:
 # ---------------------------------------------------------------- mode detection
 
 
+def is_mrc_layout(info: PageImages) -> bool:
+    """True if a page has the IA MRC structure: exactly one 1-bit soft mask."""
+    return len(info.smasks) == 1 and info.smasks[0]["bpc"] == 1
+
+
 def plan_pages(
     n_pages: int,
     inventory: dict[int, PageImages],
@@ -162,9 +167,8 @@ def plan_pages(
     convert, original = [], []
     for p in range(1, n_pages + 1):
         info = inventory.get(p, PageImages())
-        has_one_mask = len(info.smasks) == 1 and info.smasks[0]["bpc"] == 1
         oversized = [img for img in info.images if img["size"] > color_threshold]
-        is_mrc_text = has_one_mask and p not in keep and (
+        is_mrc_text = is_mrc_layout(info) and p not in keep and (
             not oversized or (looks_plain is not None and looks_plain(p, oversized))
         )
         (convert if is_mrc_text else original).append(p)
@@ -223,10 +227,15 @@ def bitonal_bytes(inventory: dict[int, PageImages]) -> int:
     )
 
 
-def detect_mode(n_pages: int, inventory: dict[int, PageImages], color_threshold: int) -> str | None:
-    """Pick 'mrc' if most pages are IA-style MRC, else 'bitonal' if there are 1-bit images."""
-    convert, _ = plan_pages(n_pages, inventory, color_threshold, set())
-    if len(convert) >= n_pages / 2:
+def detect_mode(n_pages: int, inventory: dict[int, PageImages]) -> str | None:
+    """Pick 'mrc' if most pages are IA-style MRC, else 'bitonal' if there are 1-bit images.
+
+    MRC is recognised by page structure alone. Colour-layer size decides which pages
+    get converted, not what kind of book this is: IA books can have large backgrounds
+    on many pages that are still plain paper.
+    """
+    mrc_pages = sum(is_mrc_layout(inventory.get(p, PageImages())) for p in range(1, n_pages + 1))
+    if mrc_pages >= n_pages / 2:
         return "mrc"
     if bitonal_bytes(inventory) > 0:
         return "bitonal"
@@ -549,7 +558,7 @@ def main(argv: list[str]) -> int:
     inventory = parse_image_list(run(["pdfimages", "-list", str(src)]).stdout)
     mode = args.mode
     if mode == "auto":
-        mode = detect_mode(n_pages, inventory, args.color_threshold * 1024)
+        mode = detect_mode(n_pages, inventory)
         if mode is None:
             log("no Internet Archive MRC pages or 1-bit scan images found; nothing to do")
             suggest_pdfsizeopt()
