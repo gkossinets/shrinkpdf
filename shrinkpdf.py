@@ -53,6 +53,11 @@ PDFSIZEOPT_HINT = (
 # Filters that already hold lossy or JBIG2 data; re-encoding them is out of scope.
 SKIP_FILTERS = {"/JBIG2Decode", "/DCTDecode", "/JPXDecode"}
 
+# Auto mode needs at least this much 1-bit non-JBIG2 image data to pick bitonal.
+# Below it the PDF is usually born-digital with a few logos or rules: a full
+# re-encode and render check would save almost nothing. -m bitonal overrides it.
+MIN_BITONAL_BYTES = 2 * 1024**2
+
 # Plain-paper test for mrc colour layers that exceed --color-threshold. IA stores
 # some pages (often front matter) with a full-resolution background, which is large
 # even when it holds only paper grain. Calibrated on an IA scan: paper backgrounds had
@@ -227,17 +232,24 @@ def bitonal_bytes(inventory: dict[int, PageImages]) -> int:
     )
 
 
-def detect_mode(n_pages: int, inventory: dict[int, PageImages]) -> str | None:
-    """Pick 'mrc' if most pages are IA-style MRC, else 'bitonal' if there are 1-bit images.
+def detect_mode(n_pages: int, inventory: dict[int, PageImages],
+                min_bitonal_bytes: int = MIN_BITONAL_BYTES) -> str | None:
+    """Pick 'mrc' if most pages are IA-style MRC, else 'bitonal' if there are enough 1-bit images.
 
     MRC is recognised by page structure alone. Colour-layer size decides which pages
     get converted, not what kind of book this is: IA books can have large backgrounds
     on many pages that are still plain paper.
+
+    Args:
+        n_pages: Number of pages in the document.
+        inventory: Per-page images from `parse_image_list`.
+        min_bitonal_bytes: Least 1-bit non-JBIG2 image data that makes bitonal worthwhile.
     """
     mrc_pages = sum(is_mrc_layout(inventory.get(p, PageImages())) for p in range(1, n_pages + 1))
     if mrc_pages >= n_pages / 2:
         return "mrc"
-    if bitonal_bytes(inventory) > 0:
+    # max(..., 1): even with no minimum, a PDF needs some 1-bit images to qualify.
+    if bitonal_bytes(inventory) >= max(min_bitonal_bytes, 1):
         return "bitonal"
     return None
 
@@ -560,7 +572,14 @@ def main(argv: list[str]) -> int:
     if mode == "auto":
         mode = detect_mode(n_pages, inventory)
         if mode is None:
-            log("no Internet Archive MRC pages or 1-bit scan images found; nothing to do")
+            found = bitonal_bytes(inventory)
+            if found:
+                amount = (f"{found / 1024:.0f} KB" if found < 1024**2
+                          else f"{found / 1024**2:.1f} MB")
+                log(f"only {amount} of 1-bit scan images, too little to be "
+                    f"worth re-encoding; nothing to do (use -m bitonal to force)")
+            else:
+                log("no Internet Archive MRC pages or 1-bit scan images found; nothing to do")
             suggest_pdfsizeopt()
             return 1
         log(f"mode: {mode}")

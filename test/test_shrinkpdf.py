@@ -121,9 +121,17 @@ def test_detect_mode() -> None:
     inv = shrinkpdf.parse_image_list(LISTING)
     # Page 1's 57 KB colour layer doesn't matter here: detection looks at page structure.
     assert shrinkpdf.detect_mode(3, inv) == "mrc"       # 2 of 3 MRC pages
-    assert shrinkpdf.detect_mode(5, inv) == "bitonal"   # MRC minority, has CCITT
+    # MRC minority, 1.2 MB of CCITT: bitonal only if that clears the minimum.
+    assert shrinkpdf.detect_mode(5, inv, min_bitonal_bytes=1024**2) == "bitonal"
+    assert shrinkpdf.detect_mode(5, inv, min_bitonal_bytes=2 * 1024**2) is None
     only_mrc = {p: inv[p] for p in (1, 2)}
-    assert shrinkpdf.detect_mode(5, only_mrc) is None
+    assert shrinkpdf.detect_mode(5, only_mrc, min_bitonal_bytes=0) is None
+
+
+def test_detect_mode_default_minimum_is_2_mb() -> None:
+    """Born-digital books with a few small 1-bit images (logos, rules) aren't scans."""
+    inv = shrinkpdf.parse_image_list(LISTING)
+    assert shrinkpdf.detect_mode(5, inv) is None
 
 
 # ---------------------------------------------------------------- PDF fixtures
@@ -228,7 +236,7 @@ def filters_in(path: Path) -> set[str]:
 def test_bitonal_reencodes_as_jbig2(tmp_path: Path) -> None:
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
     make_bitonal_pdf(src)
-    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2"]) == 0
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 0
     assert shrinkpdf.page_count(out) == 3
     assert filters_in(out) == {"/JBIG2Decode"}
 
@@ -241,7 +249,7 @@ def test_bitonal_refuses_output_when_render_differs(tmp_path: Path, monkeypatch)
     real = shrinkpdf.decode_1bit
     monkeypatch.setattr(shrinkpdf, "decode_1bit",
                         lambda obj, scratch: ImageChops.invert(real(obj, scratch).convert("L")).convert("1"))
-    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2"]) == 1
+    assert shrinkpdf.main([str(src), "-o", str(out), "-j", "2", "-m", "bitonal"]) == 1
     assert not out.exists()
 
 
@@ -306,6 +314,15 @@ def test_forced_mrc_without_mrc_pages_suggests_pdfsizeopt(tmp_path: Path, capsys
     assert shrinkpdf.main([str(src), "-o", str(tmp_path / "out.pdf"), "-m", "mrc"]) == 1
     assert "pdfsizeopt" in capsys.readouterr().err
     assert not (tmp_path / "out.pdf").exists()
+
+
+def test_auto_mode_skips_pdf_with_few_bitonal_images(tmp_path: Path, capsys) -> None:
+    """A few KB of 1-bit images isn't worth a full re-encode and render check."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_bitonal_pdf(src)
+    assert shrinkpdf.main([str(src), "-o", str(out)]) == 1
+    assert "-m bitonal" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_refuses_to_overwrite_input(tmp_path: Path) -> None:

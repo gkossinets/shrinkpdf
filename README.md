@@ -11,7 +11,7 @@ General-purpose optimizers often barely help on book scans, because the images a
 | `mrc` | Internet Archive scans (colour background + foreground + 1-bit JBIG2 soft mask per page) | Keeps only the text mask on plain text pages, fixes its inverted polarity, re-encodes in symbol mode, keeps colour pages (covers, plates) untouched, re-OCRs with ocrmypdf | 25 MB → 5.3 MB (370 pages) |
 | `bitonal` | Black-and-white scans stored as CCITT G4, Flate or uncompressed 1-bit images (HathiTrust, Google Books, older scanners) | Replaces each 1-bit image in place with JBIG2; page structure, text layer, bookmarks and colour images are untouched | 68 MB → 11 MB (603 pages)<br>66 MB → 20 MB (633 pages, with plates) |
 
-The mode is detected automatically.
+The mode is detected automatically. Auto mode skips PDFs with less than 2 MB of 1-bit scan images, which are usually born-digital books with a few logos or rules; `-m bitonal` forces a run.
 
 ## Why Internet Archive scans are large
 
