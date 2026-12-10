@@ -132,6 +132,18 @@ def test_is_plain_paper_rejects_small_colour_illustration() -> None:
     assert not shrinkpdf.is_plain_paper(img)
 
 
+def test_is_plain_paper_accepts_tan_paper() -> None:
+    """Old tan paper is low in blue but still bright overall; it is not a cover."""
+    assert shrinkpdf.is_plain_paper(noisy((152, 141, 115)))
+
+
+def test_is_plain_paper_ignores_stain_at_page_edge() -> None:
+    """Brown foxing along the top edge of a scan is not an illustration."""
+    img = noisy((172, 174, 148))
+    ImageDraw.Draw(img).rectangle([250, 0, 560, 25], fill=(162, 151, 105))
+    assert shrinkpdf.is_plain_paper(img)
+
+
 def test_is_plain_paper_accepts_greyish_paper() -> None:
     """Some IA backgrounds are a dull mid grey; that is still paper."""
     assert shrinkpdf.is_plain_paper(noisy((150, 145, 141)))

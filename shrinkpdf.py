@@ -69,12 +69,17 @@ MIN_BITONAL_BYTES = 2 * 1024**2
 #   colour: text pages 0.0% off the paper's chromaticity by > 0.03 (yellowing and
 #           show-through change brightness, not hue); colour vignettes and coloured
 #           headings 0.3-53%.
+# A 5% margin is ignored on each side: brown foxing along the scan edge kept 108 of
+# 238 pages of one book, and no illustration in the sample lay only in the margin.
+# Paper brightness is luma, not the darkest channel: tan paper (152, 141, 115) is low
+# in blue but bright overall; a dark blue cover is ~54.
 PAPER_THUMBNAIL = 64              # px, longest side; averages out grain and show-through
+PAPER_MARGIN = 0.05               # share of width/height ignored on each side
 PAPER_DEVIATION = 40              # levels a pixel may differ from the paper colour
 PAPER_MAX_FRACTION = 0.04         # share of pixels allowed to differ in tone
 PAPER_CHROMA_DEVIATION = 0.03     # chromaticity (r/sum, g/sum) a pixel may differ by
 PAPER_MAX_CHROMA_FRACTION = 0.002 # share of pixels allowed to differ in hue
-PAPER_MIN_LEVEL = 120             # darkest channel of the paper colour; darker is a cover
+PAPER_MIN_LUMA = 110              # paper darker than this is a cover or plate
 
 
 @dataclass
@@ -211,9 +216,11 @@ def is_plain_paper(img: "Image.Image") -> bool:
     """
     thumb = img.convert("RGB")
     thumb.thumbnail((PAPER_THUMBNAIL, PAPER_THUMBNAIL))
+    mx, my = round(thumb.width * PAPER_MARGIN), round(thumb.height * PAPER_MARGIN)
+    thumb = thumb.crop((mx, my, thumb.width - mx, thumb.height - my))
     pixels = list(thumb.getdata())
     paper = tuple(sorted(channel)[len(channel) // 2] for channel in zip(*pixels))
-    if min(paper) < PAPER_MIN_LEVEL:
+    if 0.299 * paper[0] + 0.587 * paper[1] + 0.114 * paper[2] < PAPER_MIN_LUMA:
         return False
     off_tone = sum(
         1 for px in pixels
