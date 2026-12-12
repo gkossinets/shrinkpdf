@@ -4,8 +4,8 @@
 Two modes, picked automatically (override with --mode):
 
 mrc      Internet Archive scans use mixed raster content: each page has a JPEG2000
-         colour background, a JPEG2000 foreground, and a 1-bit JBIG2 soft mask
-         holding the text. IA encodes the mask in generic JBIG2 mode with inverted
+         colour background, a JPEG2000 foreground, and a 1-bit JBIG2 mask (an
+         /SMask, or a stencil /Mask in LuraDocument-recoded files) holding the text. IA encodes the mask in generic JBIG2 mode with inverted
          polarity, which defeats symbol matching. This mode keeps only the mask on
          plain text pages, normalises polarity, re-encodes everything in symbol mode,
          keeps pages whose background shows anything but paper (covers, plates,
@@ -93,7 +93,7 @@ MRC_ILLUSTRATED_BOOK = 0.5
 class PageImages:
     """Image inventory for one page, from `pdfimages -list`."""
 
-    smasks: list[dict] = field(default_factory=list)
+    masks: list[dict] = field(default_factory=list)  # /SMask or stencil /Mask
     images: list[dict] = field(default_factory=list)
 
 
@@ -147,9 +147,11 @@ def parse_image_list(listing: str) -> dict[int, PageImages]:
             # A soft mask shares its object ID with the image it belongs to.
             "object": int(cols[10]),
             # Position on the page, which is the file number `pdfimages -f p -l p` assigns.
-            "index": len(page.smasks) + len(page.images) + inline.get(int(cols[0]), 0),
+            "index": len(page.masks) + len(page.images) + inline.get(int(cols[0]), 0),
         }
-        (page.smasks if entry["type"] == "smask" else page.images).append(entry)
+        # IA's own PDFs hold the text in an /SMask ("smask"); LuraDocument-recoded IA
+        # scans use an explicit stencil /Mask ("mask") instead. Both are the text layer.
+        (page.masks if entry["type"] in ("smask", "mask") else page.images).append(entry)
     return pages
 
 
@@ -168,8 +170,8 @@ def human(n: int) -> str:
 
 
 def is_mrc_layout(info: PageImages) -> bool:
-    """True if a page has the IA MRC structure: exactly one 1-bit soft mask."""
-    return len(info.smasks) == 1 and info.smasks[0]["bpc"] == 1
+    """True if a page has the IA MRC structure: exactly one 1-bit mask."""
+    return len(info.masks) == 1 and info.masks[0]["bpc"] == 1
 
 
 def backgrounds(info: PageImages) -> list[dict]:
@@ -178,7 +180,7 @@ def backgrounds(info: PageImages) -> list[dict]:
     The foreground only carries ink colour through the mask; anything worth keeping in
     colour (illustrations, photos, covers) sits in the background.
     """
-    masked = {m["object"] for m in info.smasks}
+    masked = {m["object"] for m in info.masks}
     return [img for img in info.images if img["object"] not in masked]
 
 
@@ -370,7 +372,7 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
     log("extracting masks")
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         pngs = list(pool.map(
-            lambda p: extract_mask(src, p, inventory[p].smasks[0]["xppi"], work), convert
+            lambda p: extract_mask(src, p, inventory[p].masks[0]["xppi"], work), convert
         ))
 
     log("encoding JBIG2 (symbol mode)")

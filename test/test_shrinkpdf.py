@@ -49,13 +49,13 @@ def test_parse_size_rejects_garbage() -> None:
 def test_parse_image_list_groups_by_page() -> None:
     inv = shrinkpdf.parse_image_list(LISTING)
     assert sorted(inv) == [1, 2, 3]
-    assert len(inv[1].images) == 2 and len(inv[1].smasks) == 1
-    assert inv[1].smasks[0] == {"type": "smask", "width": 2004, "height": 3016, "bpc": 1,
+    assert len(inv[1].images) == 2 and len(inv[1].masks) == 1
+    assert inv[1].masks[0] == {"type": "smask", "width": 2004, "height": 3016, "bpc": 1,
                                 "enc": "jbig2", "xppi": 360, "size": int(11.7 * 1024),
                                 "index": 2, "object": 752}
     assert [img["index"] for img in inv[1].images] == [0, 1]
     assert inv[2].images[0]["index"] == 0
-    assert inv[3].images[0]["enc"] == "ccitt" and not inv[3].smasks
+    assert inv[3].images[0]["enc"] == "ccitt" and not inv[3].masks
 
 
 def test_parse_image_list_counts_inline_images_in_file_numbering() -> None:
@@ -70,8 +70,25 @@ page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-pp
 """
     inv = shrinkpdf.parse_image_list(listing)
     assert [img["index"] for img in inv[1].images] == [1, 2]
-    assert inv[1].smasks[0]["index"] == 3
+    assert inv[1].masks[0]["index"] == 3
     assert [img["index"] for img in shrinkpdf.backgrounds(inv[1])] == [1]
+
+
+# LuraDocument-recoded IA scans put the text in an explicit stencil /Mask, not an /SMask.
+STENCIL_LISTING = """\
+page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio
+--------------------------------------------------------------------------------------------
+   1     0 image     575  1034  rgb     3   8  jpx    no      2506  0   100   100 2312B 0.1%
+   1     1 image    1725  3101  rgb     3   8  jpx    no      2507  0   300   300 17.3K 0.1%
+   1     2 mask     1725  3101  -       1   1  jbig2  no      2507  0   300   300 7951B 1.2%
+"""
+
+
+def test_parse_image_list_treats_stencil_mask_as_mrc_mask() -> None:
+    inv = shrinkpdf.parse_image_list(STENCIL_LISTING)
+    assert [m["index"] for m in inv[1].masks] == [2]
+    assert [img["object"] for img in shrinkpdf.backgrounds(inv[1])] == [2506]
+    assert shrinkpdf.detect_mode(1, inv) == "mrc"
 
 
 def test_plan_pages_checks_every_background_whatever_its_size() -> None:
@@ -297,13 +314,14 @@ def make_bitonal_pdf(path: Path) -> None:
 
 
 def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None,
-                 vignette_pages: tuple[int, ...] = ()) -> None:
+                 vignette_pages: tuple[int, ...] = (), stencil_mask: bool = False) -> None:
     """Three IA-style pages: low-res background, foreground with an inverted 1-bit SMask.
 
     With `grain`, backgrounds carry scan noise, which makes them large like IA's
     full-resolution front-matter backgrounds. `plate_page` (0-based) gets a dark blue
     cover instead of paper. `vignette_pages` get a small blue illustration in an
-    otherwise plain, small background.
+    otherwise plain, small background. With `stencil_mask`, the text is an explicit
+    stencil /Mask, as in LuraDocument-recoded IA scans.
     """
     pdf = pikepdf.new()
     for i in range(3):
@@ -319,9 +337,13 @@ def make_mrc_pdf(path: Path, grain: bool = False, plate_page: int | None = None,
             ImageDraw.Draw(bg_img).ellipse([180, 30, 230, 75], fill=(90, 140, 210))
         bg = jpx_stream(pdf, bg_img)
         fg = jpx_stream(pdf, Image.new("RGB", text.size, (20, 20, 20)))
-        # Soft mask: 1 = opaque, so text pixels are 1 and paper is 0 (mostly black), like IA.
-        fg.SMask = pdf.make_indirect(one_bit_stream(pdf, ImageChops.invert(text.convert("L")).convert("1"),
-                                                    stencil=False))
+        if stencil_mask:
+            # Stencil: 0 = painted, so text pixels are 0 and paper is 1.
+            fg.Mask = pdf.make_indirect(one_bit_stream(pdf, text, stencil=True))
+        else:
+            # Soft mask: 1 = opaque, so text pixels are 1 and paper is 0 (mostly black), like IA.
+            fg.SMask = pdf.make_indirect(one_bit_stream(
+                pdf, ImageChops.invert(text.convert("L")).convert("1"), stencil=False))
         add_page(pdf, {"Bg": bg, "Fg": fg},
                  b"q 612 0 0 792 0 0 cm /Bg Do Q q 612 0 0 792 0 0 cm /Fg Do Q")
     pdf.save(path)
@@ -526,9 +548,10 @@ def test_bitonal_refuses_output_when_render_differs(tmp_path: Path, monkeypatch)
 
 
 @needs_tools
-def test_mrc_rebuilds_pages_from_mask(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stencil_mask", [False, True])
+def test_mrc_rebuilds_pages_from_mask(tmp_path: Path, stencil_mask: bool) -> None:
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
-    make_mrc_pdf(src)
+    make_mrc_pdf(src, stencil_mask=stencil_mask)
     assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2"]) == 0
     assert shrinkpdf.page_count(out) == 3
     assert filters_in(out) == {"/JBIG2Decode"}
