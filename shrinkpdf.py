@@ -352,9 +352,12 @@ def shrink_mrc(src: Path, out: Path, args: argparse.Namespace, n_pages: int,
 
     illustrated = [p for p, plain in verdicts.items() if not plain]
     if verdicts and len(illustrated) > MRC_ILLUSTRATED_BOOK * len(verdicts):
+        if not args.convert_illustrated:
+            log(f"{len(illustrated)} of {len(verdicts)} pages hold illustrations; "
+                f"leaving this illustrated book untouched (--convert-illustrated overrides)")
+            return False
         log(f"{len(illustrated)} of {len(verdicts)} pages hold illustrations; "
-            f"leaving this illustrated book untouched")
-        return False
+            f"converting the rest as asked")
 
     convert, original = plan_pages(n_pages, inventory, keep, lambda p, _: verdicts[p])
     if not convert:
@@ -672,6 +675,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     mrc = ap.add_argument_group("mrc mode")
     mrc.add_argument("-k", "--keep", default="", help="comma-separated pages to keep untouched")
+    mrc.add_argument("--convert-illustrated", action="store_true",
+                     help="convert the plain pages even if most pages are illustrated")
 
     bit = ap.add_argument_group("bitonal mode")
     bit.add_argument("--batch", type=int, default=200,

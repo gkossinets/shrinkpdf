@@ -583,6 +583,23 @@ def test_mrc_leaves_mostly_illustrated_book_alone(tmp_path: Path, capsys) -> Non
 
 
 @needs_tools
+def test_mrc_convert_illustrated_overrides_book_rule(tmp_path: Path) -> None:
+    """--convert-illustrated converts the plain pages of an illustrated book and
+    still keeps every illustrated page untouched."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    make_mrc_pdf(src, vignette_pages=(0, 2))
+    assert shrinkpdf.main([str(src), "-o", str(out), "--no-ocr", "-j", "2", "-m", "mrc",
+                           "--convert-illustrated"]) == 0
+    with pikepdf.open(out) as pdf:
+        page_filters = [
+            {str(x.get("/Filter")) for x in page.images.values()} for page in pdf.pages
+        ]
+    assert "/JPXDecode" in page_filters[0]
+    assert page_filters[1] == {"/JBIG2Decode"}
+    assert "/JPXDecode" in page_filters[2]
+
+
+@needs_tools
 def test_auto_mode_detects_mrc_when_most_backgrounds_are_large(tmp_path: Path) -> None:
     """Large paper backgrounds on most pages must not hide an IA scan from auto mode."""
     src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"

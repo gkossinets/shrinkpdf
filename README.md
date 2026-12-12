@@ -42,6 +42,7 @@ shrinkpdf book.pdf                       # writes "book (small).pdf"
 shrinkpdf book.pdf -o out.pdf            # explicit output
 shrinkpdf book.pdf -t 0.9                # safer symbol matching, larger file
 shrinkpdf book.pdf -m mrc -k 1,370 --no-ocr -l eng+fra
+shrinkpdf book.pdf --convert-illustrated # convert text pages of an illustrated IA book
 shrinkpdf --help
 ```
 
@@ -59,7 +60,7 @@ shrinkpdf sample.pdf
 - **The input is never modified.** The script refuses to write over it.
 - **Bitonal mode verifies its output.** Every page is rendered before and after (50 dpi, greyscale). The output is written only if no page differs by more than 2% (`--max-diff`). A flipped image would differ by around 85%; lossy glyph matching typically stays under about 1%. If a book fails the check, try again with `-t 0.9`. In the batch above, this fixed both books that failed.
 - **Symbol matching is lossy.** At the default threshold of 0.85, near-identical glyph shapes are merged. In principle this can substitute one character for a similar one (the Xerox 6/8 problem). Use `-t 0.9` or higher for tables of numbers.
-- **MRC mode keeps anything that isn't plain paper.** Every page's background layer is checked, whatever its size: the page is converted only if the background is light and nearly uniform in both tone and hue. Yellowed paper, shading near the gutter and show-through pass as paper. Illustrations, photos, covers and coloured headings don't, even when the layer is only a few KB. `-k` keeps any pages you name. If more than half of a book's pages are illustrated, the whole book is left untouched and nothing is written.
+- **MRC mode keeps anything that isn't plain paper.** Every page's background layer is checked, whatever its size: the page is converted only if the background is light and nearly uniform in both tone and hue. Yellowed paper, shading near the gutter and show-through pass as paper. Illustrations, photos, covers and coloured headings don't, even when the layer is only a few KB. `-k` keeps any pages you name. If more than half of a book's pages are illustrated, the whole book is left untouched and nothing is written. `--convert-illustrated` converts the plain pages anyway, and every illustrated page still stays as it was.
 - **MRC mode drops paper tone and ink colour** on converted pages, and replaces the Internet Archive's OCR text with a fresh ocrmypdf/Tesseract pass. Coloured text drawn through the mask (as opposed to colour in the background) is not detected and comes out black.
 - **Bitonal mode adds OCR only where text is missing** (`ocrmypdf --skip-text`). The render check runs on the OCR'd file.
 
