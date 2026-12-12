@@ -5,8 +5,9 @@ Two modes, picked automatically (override with --mode):
 
 mrc      Internet Archive scans use mixed raster content: each page has a JPEG2000
          colour background, a JPEG2000 foreground, and a 1-bit JBIG2 mask (an
-         /SMask, or a stencil /Mask in LuraDocument-recoded files) holding the text. IA encodes the mask in generic JBIG2 mode with inverted
-         polarity, which defeats symbol matching. This mode keeps only the mask on
+         /SMask, or a stencil /Mask in LuraDocument-recoded files) holding the
+         text. IA encodes the mask in generic JBIG2 mode with inverted polarity,
+         which defeats symbol matching. This mode keeps only the mask on
          plain text pages, normalises polarity, re-encodes everything in symbol mode,
          keeps pages whose background shows anything but paper (covers, plates,
          illustrations) untouched, and re-OCRs with ocrmypdf.
